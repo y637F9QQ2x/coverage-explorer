@@ -34,8 +34,8 @@ the command palette.
 
 The format is detected from the file contents.
 
-- **drcov** — the log written by DynamoRIO's `drcov` client and by tools that imitate it (Lighthouse's Frida
-  script, QEMU's drcov plugin). Header versions 2 and 3, module table versions 1 to 5, binary and text basic
+- **drcov** — the log written by DynamoRIO's `drcov` client and by other tools that write the same format
+  (Lighthouse's Frida script, QEMU's drcov plugin). Header versions 2 and 3, module table versions 1 to 5, binary and text basic
   block tables. Binary entries use DynamoRIO's 8-byte `bb_entry_t` layout (`uint32` offset, `uint16` size,
   `uint16` module id). A 12-byte variant (`uint32` module id, `uint32` offset, `uint16` size, `uint16` zero
   padding) is accepted only when the table is exactly 12 bytes per declared entry and every padding field is
@@ -45,7 +45,7 @@ The format is detected from the file contents.
   - Blocks of unknown modules (id 65535) are skipped with a warning. A truncated basic block table is read
     as far as it goes, with a warning. QEMU's plugin declares more blocks than it writes, so its logs load
     with this warning too.
-- **module+offset** — Lighthouse's text format, one `module+hex_offset` record per line (`boombox.exe+3a06`).
+- **module+offset** — Lighthouse's text format, one `module+hex_offset` record per line (`target.exe+1c20`).
   Lines starting with `#` or `;` are comments. The module may be a name or a path.
 - **address list** — absolute hexadecimal addresses (`0x401000`, `401000`, WinDbg's `00007ff6`12345678` or
   objdump's `401000:`) separated by whitespace or commas. `#` and `;` start a comment. Every number is an
@@ -143,13 +143,15 @@ Useful expressions:
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `coverage_explorer.highlightColor` | Green | Highlight color (one of Binary Ninja's standard colors). |
-| `coverage_explorer.highlightStyle` | Solid | `Heat map` mixes the color towards red the more often a block was hit. |
-| `coverage_explorer.autoHighlight` | on | Highlight a set as soon as it is loaded or computed (an empty result is not highlighted). |
-| `coverage_explorer.maxFileSizeMiB` | 512 | Larger coverage files are refused before they are read. |
-| `coverage_explorer.reportRowLimit` | 2000 | Maximum rows in reports shown inside Binary Ninja (exports contain every row). |
+The settings are in the **Coverage Explorer** group of Binary Ninja's settings.
+
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `coverage_explorer.highlightColor` | Highlight Color | Green | Highlight color (one of Binary Ninja's standard colors). |
+| `coverage_explorer.highlightStyle` | Highlight Style | Solid | `Heat map` mixes the color towards red the more often a block was hit. |
+| `coverage_explorer.autoHighlight` | Highlight New Coverage Sets | on | Highlight a set as soon as it is loaded or computed (an empty result is not highlighted). |
+| `coverage_explorer.maxFileSizeMiB` | Maximum Coverage File Size (MiB) | 512 | Larger coverage files are refused before they are read. |
+| `coverage_explorer.reportRowLimit` | Maximum Report Rows | 2000 | Maximum rows in reports shown inside Binary Ninja (exports contain every row). |
 
 ## Hits and instruction detail
 
@@ -185,7 +187,9 @@ again onto the current analysis whenever a command uses them: blocks found by a 
 blocks that were split are counted correctly. Addresses are stored with the image base they belong to; after
 **File > Rebase** (or opening the database at another base) they are moved accordingly. If the stored state
 cannot be read, it is copied to `coverage_explorer.state.corrupt`, an error is logged and Coverage Explorer starts
-with no sets. Sets stored by earlier versions (state format 1) are read; they hold basic blocks only.
+with no sets. State written by a newer version of Coverage Explorer is not touched: the commands stop with an error
+that asks for the plugin to be updated. State format 1 (basic blocks only, written by pre-release development
+builds) is still read.
 
 Reading the analysis (every function, basic block and edge) takes a while on a large binary, so Coverage Explorer
 keeps what it read, per view, and watches the view for changes. It reads the analysis again only after Binary
@@ -208,15 +212,61 @@ is the whole analysis read.
 ## Development
 
 The algorithms and parsers live in `coverage_explorer/core/` and use only the Python standard library; the
-Binary Ninja glue is in `bn_adapter.py` and `plugin.py`. The tests run against a fake `binaryninja` module:
+Binary Ninja glue is in `bn_adapter.py` and `plugin.py`. The tests run against a fake `binaryninja` module, as in
+CI (Python 3.10 to 3.13 on Linux, Windows and macOS):
 
 ```
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-The parsers are fuzzed with seeded random input and every writer is round-tripped through its parser.
-`tests/test_api_conformance.py` compares the fake API with an installed Binary Ninja when one is found.
+The last command fails when the line and branch coverage of `coverage_explorer/core/` is below 90%. The parsers
+are fuzzed with seeded random input and every writer is round-tripped through its parser. Every test input
+(coverage logs, PE headers, views) is synthetic: `tests/samples.py` and the tests generate it from the format
+descriptions, and the repository contains no recorded coverage files and no files of other projects.
+
+Optional tests are switched on by environment variables:
+
+| Variable | Effect |
+|---|---|
+| `BN_API_PATH` | Directory that contains the `binaryninja` package of a Binary Ninja installation. `tests/test_api_conformance.py` compares the fake API with it; without the variable the usual installation directories are tried, and the test is skipped when none is found. |
+| `COVERAGE_EXPLORER_PERF` | Set to `1` to run the wall-clock tests on 64 MiB inputs (decoding a text file, the check for data after a drcov table, refusing crafted stored state). |
+
+## Prior art
+
+Coverage Explorer builds on the work of the projects below, with sincere thanks to their authors for sharing it
+openly:
+
+- [DynamoRIO](https://github.com/DynamoRIO/dynamorio) by the DynamoRIO project (BSD): its `drcov` tool records the
+  basic-block coverage logs that Coverage Explorer reads and writes. The drcov format is DynamoRIO's.
+- [Lighthouse](https://github.com/gaasedelen/lighthouse) by Markus Gaasedelen (MIT): the coverage explorer for IDA
+  Pro and Binary Ninja. It paints coverage in the disassembly, lists it per function in its Coverage Overview and
+  combines coverage sets in its composing shell with `|`, `&`, `^` and `-`; the set expressions of Coverage
+  Explorer follow that idea. The module+offset format and the Frida drcov script mentioned above are Lighthouse's,
+  and its coverage guide describes the address-trace format as well. Lighthouse describes itself as "A Coverage
+  Explorer for Reverse Engineers"; this extension's name is a plain description of the same kind of tool, and it is
+  a separate and much younger project.
+- [bncov](https://github.com/ForAllSecure/bncov) by ForAllSecure (MIT): scriptable coverage analysis and
+  visualization for Binary Ninja, with heat-map highlighting, rare blocks, frontier blocks (covered blocks with an
+  uncovered outgoing edge) and a coverage database for scripts over many inputs. The coverage frontier of Coverage
+  Explorer uses the same definition as bncov's frontier blocks.
+- [Ariadne](https://github.com/seeinglogic/ariadne) by Mark Griffin (MIT): an interactive call graph for Binary
+  Ninja that shows coverage (through bncov) and how much uncovered complexity lies behind each function, a measure
+  related to the way the frontier is ranked here.
+- QEMU's drcov plugin (`contrib/plugins/drcov.c` in [QEMU](https://www.qemu.org/), by Ivanov Arkady,
+  GPL-2.0-or-later) writes drcov logs of programs run under QEMU; Coverage Explorer reads those logs as data.
+
+Coverage Explorer is a small, independent helper and covers just part of what these projects offer: it has no
+interactive coverage table or live composing shell like Lighthouse, and no scripting interface for coverage
+databases like bncov. It is meant as a modest complement to them for work inside Binary Ninja, not as a
+replacement.
+
+No code from these projects is used; this implementation follows the public format documentation (Lighthouse's
+description of the module+offset and address-trace formats) and the drcov log layout as DynamoRIO's open-source
+`drcov` tool writes it. Coverage Explorer is not affiliated with or endorsed by DynamoRIO, Lighthouse, bncov,
+Ariadne, QEMU or their authors.
 
 ## License
 
-MIT. Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

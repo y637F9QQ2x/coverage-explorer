@@ -8,7 +8,9 @@ would reach new code.
 from __future__ import annotations
 
 from collections.abc import Set as AbstractSet
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
+
+from .errors import check_cancelled
 
 __all__ = ["find_frontier", "frontier_edges", "reachable_uncovered", "uncovered_successors"]
 
@@ -47,13 +49,16 @@ def reachable_uncovered(
     covered: AbstractSet[int],
     cfg_edges: Mapping[int, Iterable[int]],
     budget: list[int] | None = None,
+    *,
+    cancelled: Callable[[], bool] | None = None,
 ) -> int | None:
     """Number of uncovered blocks reachable from ``starts`` without passing through a covered block.
 
     The uncovered blocks among ``starts`` count too.  ``budget`` is a
     one-element list with the number of blocks that may still be visited; it
     is decreased, and ``None`` is returned once it runs out (so that callers
-    can bound the total work over many calls).
+    can bound the total work over many calls).  ``cancelled`` is asked while
+    the blocks are visited (see :func:`~.errors.check_cancelled`).
     """
     seen: set[int] = set()
     stack = [block for block in starts if block not in covered]
@@ -61,6 +66,7 @@ def reachable_uncovered(
         block = stack.pop()
         if block in seen:
             continue
+        check_cancelled(cancelled, len(seen), "estimating the uncovered code behind the frontier")
         if budget is not None:
             if budget[0] <= 0:
                 return None

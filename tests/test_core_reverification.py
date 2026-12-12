@@ -237,7 +237,7 @@ def _expression_registry(index: ViewIndex) -> CoverageRegistry:
     for name, expression, bindings in expressions:
         registry.add(CoverageSet(name, frozenset(), KIND_EXPRESSION, expression, expression=expression,
                                  bindings=bindings))
-    registry.add(CoverageSet("OLD", frozenset({0x1040, 0x9999})))  # basic blocks only (version 1.0)
+    registry.add(CoverageSet("OLD", frozenset({0x1040, 0x9999})))  # basic blocks only (state format 1)
     registry.add(CoverageSet("GONE", frozenset({0x2000}), KIND_EXPRESSION, "Z", expression="Z", bindings=(("Z", 99),)))
     return registry
 

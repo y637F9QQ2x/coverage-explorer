@@ -26,7 +26,14 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optio
 import binaryninja as bn
 
 from .core.algebra import format_expression
-from .core.errors import CoverageExplorerError, LimitError, ParseError
+from .core.errors import (
+    CoverageExplorerError,
+    LimitError,
+    NewerStateError,
+    OperationCancelled,
+    ParseError,
+    check_cancelled,
+)
 from .core.exporters import markdown_escape, ranges_to_markdown, to_markdown
 from .core.index import InstructionLister, ViewIndex
 from .core.matching import PAGE_SIZE, MatchResult, align_up, match_modules_detailed, rebase_intervals, split_range
@@ -52,7 +59,7 @@ from .core.parsers import (
     write_module_offset_text,
 )
 from .core.pe import PeHeader, parse_pe_header
-from .core.profile import CoverageProfile
+from .core.profile import CoverageProfile, ProfileUnion
 from .core.registry import (
     HIGHLIGHT_HEAT,
     HIGHLIGHT_SOLID,
@@ -63,7 +70,7 @@ from .core.registry import (
     HighlightState,
     make_set,
 )
-from .core.slide import estimate_slide, inside_ratio
+from .core.slide import estimate_slide, inside_ratio, sample_addresses
 
 __all__ = [
     "COUNT_KEY",
@@ -158,21 +165,26 @@ MAX_LOCAL_FUNCTIONS = 512
 """Most functions read to answer a question about one address or function before the whole analysis is read."""
 OUTSIDE_RATIO_WARNING = 0.5
 _CORRUPT_COPY_LIMIT = 1 << 20
+"""Most characters kept of a corrupt state that is not a string (its ``repr``); string states are kept in full."""
 _CANCEL_CHECK_INTERVAL = 256
-_HEADER_READ = 0x1000
+_HEADER_READ = (1 << 16) + 0x100
+"""Bytes read for the PE header: every ``e_lfanew`` that :func:`parse_pe_header` accepts, plus the header itself."""
+_MAX_SUMMARY_SIZE = MAX_SETS * (64 << 10)
+"""Longest summary read on the UI thread; a valid one of :data:`MAX_SETS` sets is far smaller."""
 _BUSY_STATES = ("DiscoveryState", "DisassembleState", "AnalyzeState", "ExtendedAnalyzeState")
 _NO_SPEC = (0, 0, 0, 0, 0, 0, 0, 255)
 
-_LOCKS: dict[int, threading.RLock] = {}
+# A lock lives while a task holds it (a ``with`` block keeps it referenced); then its entry goes away.
+_LOCKS: weakref.WeakValueDictionary[int, threading.RLock] = weakref.WeakValueDictionary()
 _LOCKS_GUARD = threading.Lock()
+
+# Per session: (length, hash, image base) of the stored state last decoded or saved, and a private copy of it.
+_REGISTRY_CACHE: dict[int, tuple[int, int, int, CoverageRegistry]] = {}
+_REGISTRY_GUARD = threading.Lock()
 
 
 class AdapterError(CoverageExplorerError):
     """The view or the file system does not allow the requested operation."""
-
-
-class OperationCancelled(CoverageExplorerError):
-    """The user cancelled the operation."""
 
 
 # ----------------------------------------------------------------- logging
@@ -510,7 +522,12 @@ def _retire(entry: _CachedIndex) -> None:
 
 
 def release_session(session_id: Any) -> int:
-    """Drop the cached indexes of one session and the view wrappers held for them; returns how many."""
+    """Drop the cached indexes of one session and the view wrappers held for them; returns how many.
+
+    The decoded coverage sets kept for the session (see :func:`load_registry`) are dropped too.
+    """
+    with _REGISTRY_GUARD:
+        _REGISTRY_CACHE.pop(session_id, None)
     with _CACHE_GUARD:
         keys = [key for key in _INDEX_CACHE if key[0] == session_id]
         entries = [_INDEX_CACHE.pop(key) for key in keys]
@@ -754,48 +771,117 @@ def read_file(path: str, max_size: int) -> bytes:
     return data
 
 
-def _new_file_mode(path: str) -> int:
-    """Permissions for a written file: those of the file it replaces, else what the umask allows."""
+def _new_file_mode(path: str) -> int | None:
+    """Permissions of the file a write replaces; ``None`` when there is none.
+
+    A new file is created with ``0o666``, which :func:`os.open` reduces by the
+    umask, so the umask is never read (reading it means setting it, which
+    would briefly change it for every thread of the process).
+    """
     try:
         return stat.S_IMODE(os.stat(path).st_mode)
     except OSError:
-        pass
-    mask = os.umask(0)
-    os.umask(mask)
-    return 0o666 & ~mask
+        return None
+
+
+_TEMPORARY_PREFIX = ".coverage-explorer-"
+_TEMPORARY_SUFFIX = ".tmp"
+_TEMPORARY_RANDOM_BYTES = 6
+_TEMPORARY_ATTEMPTS = 16
+
+
+class _OwnTemporary:
+    """A temporary file that one :func:`write_file` call created next to its target.
+
+    Only :func:`_create_own_temporary` makes these, right after
+    ``os.open(..., O_CREAT | O_EXCL)`` succeeded under a fresh random name, so
+    the file did not exist before and belongs to that call.  ``owned`` turns
+    ``False`` once the file was renamed over the target (it is the user's
+    file from then on) or removed.
+    """
+
+    __slots__ = ("owned", "path")
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.owned = True
+
+
+def _is_temporary_name(name: str) -> bool:
+    """Whether ``name`` has the form of the names :func:`_create_own_temporary` gives its files."""
+    middle = name[len(_TEMPORARY_PREFIX) : len(name) - len(_TEMPORARY_SUFFIX)]
+    return (
+        name.startswith(_TEMPORARY_PREFIX)
+        and name.endswith(_TEMPORARY_SUFFIX)
+        and len(middle) == 2 * _TEMPORARY_RANDOM_BYTES
+        and all(character in "0123456789abcdef" for character in middle)
+    )
+
+
+def _create_own_temporary(directory: str, mode: int) -> tuple[_OwnTemporary, int]:
+    """Create a new, empty temporary file in ``directory``: the file and an open descriptor of it."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(_TEMPORARY_ATTEMPTS):
+        name = f"{_TEMPORARY_PREFIX}{os.urandom(_TEMPORARY_RANDOM_BYTES).hex()}{_TEMPORARY_SUFFIX}"
+        path = os.path.join(directory, name)
+        try:
+            descriptor = os.open(path, flags, mode)
+        except FileExistsError:
+            continue  # somebody else's file: never touched
+        return _OwnTemporary(path), descriptor
+    raise FileExistsError(17, "no unused temporary file name")
+
+
+def _remove_own_temporary(temporary: _OwnTemporary) -> bool:
+    """Delete a temporary file that the calling :func:`write_file` created itself; whether it was deleted.
+
+    THE ONLY FILE DELETION IN COVERAGE EXPLORER.  This is the single function
+    allowed to call ``os.remove`` (``DELETE_ALLOWED`` in
+    tests/test_engineering_rules.py).  It deletes nothing but an
+    :class:`_OwnTemporary` that its call still owns (created with ``O_EXCL``
+    and not yet renamed over the target) and whose name is one of
+    :func:`_create_own_temporary`'s names, and it does so at most once.  A
+    user's file, a path given as a string, or a temporary file somebody else
+    created is never deleted.  Failures are ignored: a left-over temporary
+    file is harmless.
+    """
+    if not isinstance(temporary, _OwnTemporary) or not temporary.owned:
+        return False
+    temporary.owned = False
+    if not _is_temporary_name(os.path.basename(temporary.path)):
+        return False
+    try:
+        os.remove(temporary.path)
+    except OSError:
+        return False
+    return True
 
 
 def write_file(path: str, data: bytes) -> None:
     """Write ``data`` to ``path`` atomically (a temporary file is renamed over it).
 
     The result has the permissions of the file it replaces, or the usual
-    permissions of a new file (``0o666`` less the umask).
+    permissions of a new file (``0o666`` less the umask).  When the write
+    fails, the temporary file this call created is removed again (through
+    :func:`_remove_own_temporary`, the only deletion); ``path`` keeps its
+    old contents.
     """
     directory = os.path.dirname(os.path.abspath(path))
     mode = _new_file_mode(path)
-    temporary = ""
-    descriptor = -1
     try:
-        for _ in range(16):
-            temporary = os.path.join(directory, f".coverage-explorer-{os.urandom(6).hex()}.tmp")
-            try:
-                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
-                break
-            except FileExistsError:
-                continue
-        else:
-            raise FileExistsError(17, "no unused temporary file name")
+        temporary, descriptor = _create_own_temporary(directory, 0o666 if mode is None else mode)
     except OSError as exc:
         raise AdapterError(f"cannot write {path}: {exc.strerror or exc}") from None
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
-        with contextlib.suppress(OSError):
-            os.chmod(temporary, mode)  # os.open applies the umask; keep the replaced file's mode exactly
-        os.replace(temporary, path)
+        if mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(temporary.path, mode)  # os.open applies the umask; keep the replaced file's mode exactly
+        os.replace(temporary.path, path)
+        temporary.owned = False  # it is the target now
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
+        _remove_own_temporary(temporary)
         raise AdapterError(f"cannot write {path}: {exc.strerror or exc}") from None
 
 
@@ -830,20 +916,29 @@ def _session_id(bv: Any) -> int:
 
 
 def state_lock(bv: Any) -> threading.RLock:
-    """Lock serialising read-modify-write cycles of one view's coverage sets."""
+    """Lock serialising read-modify-write cycles of one view's coverage sets.
+
+    The same lock is returned while any caller still holds it; once nobody
+    does, it is forgotten (a session does not keep a lock for good).
+    """
     key = _session_id(bv)
     with _LOCKS_GUARD:
         lock = _LOCKS.get(key)
         if lock is None:
-            lock = _LOCKS[key] = threading.RLock()
+            lock = threading.RLock()
+            _LOCKS[key] = lock
         return lock
 
 
 def _quarantine(bv: Any, stored: Any, reason: str) -> None:
     try:
-        text = stored if isinstance(stored, str) else repr(stored)
-        bv.store_metadata(CORRUPT_KEY, text[:_CORRUPT_COPY_LIMIT])
-        kept = f"a copy was kept in the metadata key '{CORRUPT_KEY}'"
+        if isinstance(stored, str):
+            copy, truncated = stored, False  # it fitted in the metadata already, so it fits again
+        else:
+            text = repr(stored)
+            copy, truncated = text[:_CORRUPT_COPY_LIMIT], len(text) > _CORRUPT_COPY_LIMIT
+        bv.store_metadata(CORRUPT_KEY, copy)
+        kept = f"{'a truncated' if truncated else 'a'} copy was kept in the metadata key '{CORRUPT_KEY}'"
     except Exception:
         kept = "no copy could be kept"
     with contextlib.suppress(Exception):
@@ -854,30 +949,65 @@ def _quarantine(bv: Any, stored: Any, reason: str) -> None:
     log_error(f"the stored coverage sets could not be read ({reason}); {kept}; starting with no sets")
 
 
+def _cached_registry(bv: Any, text: str, base: int) -> CoverageRegistry | None:
+    """A copy of the sets last decoded from or saved as ``text`` at image base ``base`` in this session."""
+    with _REGISTRY_GUARD:
+        cached = _REGISTRY_CACHE.get(_session_id(bv))
+    if cached is None or cached[0] != len(text) or cached[2] != base or cached[1] != hash(text):
+        return None
+    return cached[3].copy()  # the cached registry is never handed out, so it never changes
+
+
+def _remember_registry(bv: Any, text: str, base: int, registry: CoverageRegistry) -> None:
+    entry = (len(text), hash(text), base, registry.copy())
+    with _REGISTRY_GUARD:
+        _REGISTRY_CACHE[_session_id(bv)] = entry
+
+
 def load_registry(bv: Any) -> CoverageRegistry:
     """The coverage sets stored in ``bv``'s metadata (empty when absent or corrupt).
 
     Addresses are moved to the view's current image base when the view was
-    rebased since they were stored.
+    rebased since they were stored.  The stored state is decoded only when
+    it changed since this session last decoded or saved it; otherwise a copy
+    of that result is returned (changing it changes nothing stored).  State
+    written by a newer version of Coverage Explorer is refused with an
+    :class:`AdapterError` and left as it is.
     """
     base = image_base(bv)
     try:
         stored = bv.query_metadata(STATE_KEY)
     except KeyError:
         return CoverageRegistry(base)
+    except Exception as exc:  # undecodable metadata: Binary Ninja raises TypeError, ValueError, RecursionError, ...
+        # Not quarantined: a value that cannot be read cannot be copied either.  The next save replaces it.
+        log_error(f"the stored coverage sets cannot be read from the database ({exc!r}); starting with no sets")
+        return CoverageRegistry(base)
     if not isinstance(stored, str):
         _quarantine(bv, stored, f"unexpected {type(stored).__name__} value")
         return CoverageRegistry(base)
+    cached = _cached_registry(bv, stored, base)
+    if cached is not None:
+        return cached
     try:
-        return CoverageRegistry.from_json(stored, image_base=base)
+        registry = CoverageRegistry.from_json(stored, image_base=base)
+    except NewerStateError:
+        raise AdapterError(
+            "the coverage sets of this database were stored by a newer version of Coverage Explorer; update the "
+            "plugin to use them. Nothing was changed."
+        ) from None
     except ParseError as exc:
         _quarantine(bv, stored, str(exc))
         return CoverageRegistry(base)
+    _remember_registry(bv, stored, base, registry)
+    return registry
 
 
 def save_registry(bv: Any, registry: CoverageRegistry) -> None:
     registry.image_base = image_base(bv)
-    bv.store_metadata(STATE_KEY, registry.to_json())
+    text = registry.to_json()
+    bv.store_metadata(STATE_KEY, text)
+    _remember_registry(bv, text, registry.image_base, registry)
     bv.store_metadata(COUNT_KEY, len(registry))
     bv.store_metadata(SUMMARY_KEY, json.dumps(registry.summaries(), ensure_ascii=True))
     bv.store_metadata(HIGHLIGHT_KEY, registry.highlight.set_name if registry.highlight is not None else "")
@@ -896,12 +1026,24 @@ def set_summaries(bv: Any) -> list[dict[str, Any]]:
     """Name, kind, block count and source of every set, without reading the stored blocks.
 
     Databases written before the summary existed fall back to the full state.
+    A summary no valid database holds (larger than :data:`_MAX_SUMMARY_SIZE`
+    or with more than :data:`MAX_SETS` sets) is ignored with a warning: this
+    runs on the UI thread, so nothing large is parsed here.
     """
     try:
         stored = bv.query_metadata(SUMMARY_KEY)
+    except Exception:
+        stored = None
+    if isinstance(stored, str) and len(stored) > _MAX_SUMMARY_SIZE:
+        log_warn(f"the stored list of coverage sets is {len(stored)} characters long and was ignored")
+        return []
+    try:
         items = json.loads(stored) if isinstance(stored, str) else None
     except Exception:
         items = None
+    if isinstance(items, list) and len(items) > MAX_SETS:
+        log_warn(f"the stored list of coverage sets names {len(items)} sets (at most {MAX_SETS}) and was ignored")
+        return []
     if isinstance(items, list) and all(
         isinstance(item, dict)
         and isinstance(item.get("name"), str)
@@ -1084,10 +1226,12 @@ def _map(
         starts = [start for start, _ in intervals]
         blocks = index.blocks_map()
         delta = 0
+        # Sampled once for both checks (sampling sorts the distinct addresses, millions of them in a long trace).
+        sample = sample_addresses(starts) if runtime_base is None and intervals else []
         if runtime_base is not None:
             delta = target.base - runtime_base
-        elif intervals and inside_ratio(starts, blocks) < 0.5:
-            estimate = estimate_slide(starts, sorted(index.block_starts()), blocks)
+        elif intervals and inside_ratio(starts, blocks, sample=sample) < 0.5:
+            estimate = estimate_slide(starts, sorted(index.block_starts()), blocks, sample=sample)
             if estimate is not None:
                 delta = estimate.delta
                 warnings.append(
@@ -1129,9 +1273,11 @@ def _map(
     return _Mapped(profile, covered, match, modules, len(intervals), warnings, slide)
 
 
-def _read(path: str, target: Module, limits: ParseLimits) -> CoverageData:
+def _read(
+    path: str, target: Module, limits: ParseLimits, cancelled: Callable[[], bool] | None = None
+) -> CoverageData:
     data = read_file(path, limits.max_input_size)
-    coverage = parse_coverage(data, base=0, name=target.path, limits=limits)
+    coverage = parse_coverage(data, base=0, name=target.path, limits=limits, cancelled=cancelled)
     if not coverage.blocks:
         detail = f" ({coverage.warnings[0]})" if coverage.warnings else ""
         raise AdapterError(f"{os.path.basename(path) or path} contains no usable coverage records{detail}")
@@ -1185,7 +1331,7 @@ def load_coverage(
     """
     ensure_room(registry)
     target = binary_module(bv)
-    coverage = _read(path, target, limits)
+    coverage = _read(path, target, limits, cancelled)
     if index is None:
         index = build_index(bv, cancelled)
     name = os.path.basename(path) or path
@@ -1216,7 +1362,7 @@ def load_coverage(
         records=mapped.records,
         outside=outside,
         total_blocks=index.block_count,
-        rows=index.function_rows(mapped.covered, profile=mapped.profile, instructions=lister),
+        rows=index.function_rows(mapped.covered, profile=mapped.profile, instructions=lister, cancelled=cancelled),
         warnings=warnings,
         slide=mapped.slide,
     )
@@ -1252,24 +1398,44 @@ class DirectoryResult:
         return sum(1 for outcome in self.files if not outcome.error)
 
 
-def _file_counts(
-    index: ViewIndex, profile: CoverageProfile, covered: Iterable[set[int]]
-) -> dict[tuple[int, int], int]:
+def _file_counts(index: ViewIndex, profile: CoverageProfile, counts: Mapping[int, int]) -> dict[tuple[int, int], int]:
     """``(start, end) -> files`` of the blocks that more files reached than the combined profile can tell.
 
-    The profile counts the files that recorded each byte or address; files
-    that reached a block at different addresses (address traces, ranges that
-    end inside the block) are counted here instead.
+    ``counts`` maps each block start to the number of files that covered the
+    block.  The profile counts the files that recorded each byte or address;
+    files that reached a block at different addresses (address traces, ranges
+    that end inside the block) are counted here instead.
     """
-    counts: Counter[int] = Counter()
-    for blocks in covered:
-        counts.update(blocks)
     hits: dict[tuple[int, int], int] = {}
     for block, count in counts.items():
         end = index.block_end(block)
         if end is not None and count > profile.hits(block, end):
             hits[(block, end)] = count
     return hits
+
+
+def _read_and_map(
+    path: str,
+    target: Module,
+    index: ViewIndex,
+    limits: ParseLimits,
+    outcome: FileOutcome,
+    cancelled: Callable[[], bool] | None,
+) -> _Mapped | None:
+    """One file of a directory mapped onto ``index``; ``None`` (with ``outcome.error`` set) when it cannot be.
+
+    The parsed file (every module's records) is released when this returns:
+    only the mapped coverage of the target module is kept.
+    """
+    try:
+        coverage = _read(path, target, limits, cancelled)
+        outcome.source_format = coverage.source_format
+        return _map(coverage, target, index, os.path.basename(path) or path)
+    except OperationCancelled:
+        raise
+    except CoverageExplorerError as exc:
+        outcome.error = str(exc)
+        return None
 
 
 def load_directory(
@@ -1289,7 +1455,9 @@ def load_directory(
     the number of files that reached it; otherwise every file becomes its own set (until
     the set limit is reached).  Files that cannot be read or mapped are
     reported, not fatal; nothing is asked interactively.  The sets are named
-    but not added to ``registry``.
+    but not added to ``registry``.  No parsed file is kept after it was
+    mapped, and a combined load keeps only the running union of the files,
+    not each file's coverage.
     """
     ensure_room(registry)
     paths = list_directory(directory)
@@ -1303,28 +1471,36 @@ def load_directory(
     if index is None:
         index = build_index(bv, cancelled)
     outcomes: list[FileOutcome] = []
-    mapped_files: list[tuple[FileOutcome, CoverageData, _Mapped]] = []
+    loaded: list[FileOutcome] = []
+    per_file: list[tuple[FileOutcome, _Mapped]] = []  # one set per file: kept, they become the sets
+    union = ProfileUnion()  # combined: the running union of the files' coverage ...
+    reached: Counter[int] = Counter()  # ... and how many files covered each block
+    records = 0
+    formats: set[str] = set()
+    modules: set[str] = set()
     for position, path in enumerate(paths, 1):
         if cancelled is not None and cancelled():
             raise OperationCancelled("cancelled while loading the directory")
-        name = os.path.basename(path) or path
         if progress is not None:
-            progress(f"loading {position}/{len(paths)}: {name}")
+            progress(f"loading {position}/{len(paths)}: {os.path.basename(path) or path}")
         outcome = FileOutcome(path)
         outcomes.append(outcome)
-        try:
-            coverage = _read(path, target, limits)
-            outcome.source_format = coverage.source_format
-            mapped = _map(coverage, target, index, name)
-        except OperationCancelled:
-            raise
-        except CoverageExplorerError as exc:
-            outcome.error = str(exc)
+        mapped = _read_and_map(path, target, index, limits, outcome, cancelled)
+        if mapped is None:
             continue
         outcome.records = mapped.records
         outcome.covered_blocks = len(mapped.covered)
-        mapped_files.append((outcome, coverage, mapped))
-    if not mapped_files:
+        loaded.append(outcome)
+        if combine:
+            union.add(mapped.profile)
+            reached.update(mapped.covered)
+            records += mapped.records
+            formats.add(outcome.source_format)
+            modules.update(module.name or module.path for module in mapped.modules)
+        else:
+            per_file.append((outcome, mapped))
+        mapped = None  # a combined load keeps nothing of the file but the running totals
+    if not loaded:
         first = next((outcome for outcome in outcomes if outcome.error), None)
         detail = f"; {os.path.basename(first.path)}: {first.error}" if first is not None else ""
         raise AdapterError(f"none of the {len(outcomes)} files in {directory} could be loaded{detail}")
@@ -1333,32 +1509,32 @@ def load_directory(
     outside: list[tuple[int, int, str]] = []
     lister = instruction_lister(bv)
     if combine:
-        profile = CoverageProfile.union(mapped.profile for _, _, mapped in mapped_files)
+        profile = union.result()
         covered = index.covered_by_profile(profile)
         outside = outside_ranges(bv, index, profile)
-        block_hits = _file_counts(index, profile, [mapped.covered for _, _, mapped in mapped_files])
-        formats = sorted({coverage.source_format for _, coverage, _ in mapped_files})
-        modules = sorted({module.name or module.path for _, _, mapped in mapped_files for module in mapped.modules})
+        block_hits = _file_counts(index, profile, reached)
         item = make_set(
             registry,
             covered,
             kind=KIND_FILE,
             source=directory,
-            source_format=", ".join(formats),
-            module=", ".join(modules),
-            records=sum(mapped.records for _, _, mapped in mapped_files),
+            source_format=", ".join(sorted(formats)),
+            module=", ".join(sorted(modules)),
+            records=records,
             unmapped=len(outside),
             profile=profile,
-            files=len(mapped_files),
+            files=len(loaded),
             block_hits=block_hits,
         )
         sets.append(item)
-        for outcome, _, _ in mapped_files:
+        for outcome in loaded:
             outcome.set_name = item.name
-        rows = index.function_rows(covered, profile=profile, instructions=lister, block_hits=block_hits)
+        rows = index.function_rows(
+            covered, profile=profile, instructions=lister, block_hits=block_hits, cancelled=cancelled
+        )
     else:
         scratch = registry.copy()  # names and ids continue where the registry's left off
-        for outcome, coverage, mapped in mapped_files:
+        for outcome, mapped in per_file:
             if len(scratch) >= MAX_SETS:
                 outcome.error = f"not loaded: at most {MAX_SETS} coverage sets can be kept"
                 continue
@@ -1368,7 +1544,7 @@ def load_directory(
                     mapped.covered,
                     kind=KIND_FILE,
                     source=outcome.path,
-                    source_format=coverage.source_format,
+                    source_format=outcome.source_format,
                     module=", ".join(sorted({module.name or module.path for module in mapped.modules})),
                     records=mapped.records,
                     unmapped=len(index.outside(mapped.profile)),
@@ -1502,7 +1678,9 @@ def _instruction_spec(function: Any, address: int) -> tuple[int, ...] | None:
         return None
 
 
-def _validated(bv: Any, state: HighlightState | None) -> HighlightState | None:
+def _validated(
+    bv: Any, state: HighlightState | None, cancelled: Callable[[], bool] | None = None
+) -> HighlightState | None:
     """``state`` without the blocks and instructions that no longer show the colour Coverage Explorer applied.
 
     The user may have recoloured them, undone the highlight or reanalysed;
@@ -1510,11 +1688,17 @@ def _validated(bv: Any, state: HighlightState | None) -> HighlightState | None:
     """
     if state is None:
         return None
-    blocks = frozenset(block for block in state.blocks if _block_spec(bv, block) == _applied_spec(state, block))
+    kept = []
+    for count, block in enumerate(state.blocks):
+        check_cancelled(cancelled, count, "checking the highlight")
+        if _block_spec(bv, block) == _applied_spec(state, block):
+            kept.append(block)
+    blocks = frozenset(kept)
     base = color_spec(highlight_color(state.color))
     functions: dict[int, Any] = {}
     instructions = {}
-    for address, owner in state.instructions.items():
+    for count, (address, owner) in enumerate(state.instructions.items()):
+        check_cancelled(cancelled, count, "checking the highlight")
         if owner not in functions:
             functions[owner] = _function_at(bv, owner)
         function = functions[owner]
@@ -1546,11 +1730,23 @@ def _paint_instruction(function: Any, address: int, color: Any) -> None:
     function.set_user_instr_highlight(address, color)
 
 
-def _restore(bv: Any, state: HighlightState, keep_blocks: frozenset[int], keep_instructions: set[int]) -> int:
+def _restore(
+    bv: Any,
+    state: HighlightState,
+    keep_blocks: frozenset[int],
+    keep_instructions: set[int],
+    cancelled: Callable[[], bool] | None = None,
+) -> int:
+    """Give the blocks and instructions of ``state`` (but the kept ones) their previous colours.
+
+    Call inside :func:`undo_group`, which reverts what was repainted when ``cancelled`` stops it.
+    """
     restored = 0
-    for block in sorted(state.blocks - keep_blocks):
+    for count, block in enumerate(sorted(state.blocks - keep_blocks)):
+        check_cancelled(cancelled, count, "restoring the previous colors")
         restored += _paint_block(bv, block, color_from_spec(state.previous.get(block, _NO_SPEC)))
-    for address in sorted(set(state.instructions) - keep_instructions):
+    for count, address in enumerate(sorted(set(state.instructions) - keep_instructions)):
+        check_cancelled(cancelled, count, "restoring the previous colors")
         function = _function_at(bv, state.instructions[address])
         if function is not None:
             _paint_instruction(function, address, color_from_spec(state.instruction_previous.get(address, _NO_SPEC)))
@@ -1577,18 +1773,20 @@ def validate_highlight(bv: Any, registry: CoverageRegistry) -> bool:
     return True
 
 
-def clear_highlight(bv: Any, registry: CoverageRegistry) -> int:
+def clear_highlight(bv: Any, registry: CoverageRegistry, cancelled: Callable[[], bool] | None = None) -> int:
     """Remove the highlight Coverage Explorer applied; returns the number of blocks and instructions reset.
 
     Each block and instruction gets back the colour it had before, unless the
-    user has recoloured it since (it is then left as it is).
+    user has recoloured it since (it is then left as it is).  When
+    ``cancelled`` stops it, every colour and ``registry.highlight`` stay as
+    they were.
     """
-    state = _validated(bv, registry.highlight)
+    state = _validated(bv, registry.highlight, cancelled)
     if state is None:
         registry.highlight = None
         return 0
     with undo_group(bv):
-        count = _restore(bv, state, frozenset(), set())
+        count = _restore(bv, state, frozenset(), set(), cancelled)
     registry.highlight = None
     return count
 
@@ -1621,6 +1819,7 @@ def apply_highlight(
     index: ViewIndex | None = None,
     style: str = HIGHLIGHT_SOLID,
     lister: InstructionLister | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> HighlightResult:
     """Highlight the blocks of set ``name`` in one undo step, replacing the previous highlight.
 
@@ -1628,7 +1827,10 @@ def apply_highlight(
     is not painted; its executed instructions are.  The ``heat`` style mixes
     the colour towards red by how often a block was hit.  Colours the blocks
     had before are remembered and restored when the highlight is removed.
+    When ``cancelled`` stops it, the undo step is reverted: every colour and
+    ``registry.highlight`` stay as they were.
     """
+    what = "highlighting the coverage set"
     coverage_set = registry.get(name)
     if color_name not in HIGHLIGHT_COLORS:
         color_name = DEFAULT_COLOR
@@ -1636,7 +1838,8 @@ def apply_highlight(
         style = HIGHLIGHT_SOLID
     partial: dict[int, list[int]] = {}
     if coverage_set.profile is not None and index is not None and lister is not None:
-        for start, end in index.partial_blocks(coverage_set.blocks, coverage_set.profile):
+        for count, (start, end) in enumerate(index.partial_blocks(coverage_set.blocks, coverage_set.profile)):
+            check_cancelled(cancelled, count, what)
             executed = [
                 address
                 for address, length in lister(start, end)
@@ -1645,7 +1848,10 @@ def apply_highlight(
             if executed:
                 partial[start] = executed
     # One lookup per block: the same Binary Ninja blocks are read, remembered and painted.
-    found = {block: _blocks_at(bv, block) for block in frozenset(coverage_set.blocks) - set(partial)}
+    found: dict[int, list[Any]] = {}
+    for count, block in enumerate(frozenset(coverage_set.blocks) - set(partial)):
+        check_cancelled(cancelled, count, what)
+        found[block] = _blocks_at(bv, block)
     full = frozenset(block for block, blocks in found.items() if blocks)
     mixes = _heat_mixes(coverage_set, full, index) if style == HIGHLIGHT_HEAT else {}
     instructions: dict[int, int] = {}
@@ -1656,15 +1862,16 @@ def apply_highlight(
             continue
         for address in executed:
             instructions[address] = int(function.start)
-    old = _validated(bv, registry.highlight)
+    old = _validated(bv, registry.highlight, cancelled)
     new = HighlightState(name, color_name, full, style, mixes, {}, instructions, {})
     previous: dict[int, tuple[int, ...]] = {}
     instruction_previous: dict[int, tuple[int, ...]] = {}
     base_color = highlight_color(color_name)
-    with undo_group(bv):
+    with undo_group(bv):  # a cancellation below reverts everything painted so far
         if old is not None:
-            _restore(bv, old, full, set(instructions))
-        for block in sorted(full):
+            _restore(bv, old, full, set(instructions), cancelled)
+        for count, block in enumerate(sorted(full)):
+            check_cancelled(cancelled, count, what)
             if old is not None and block in old.blocks:
                 if block in old.previous:
                     previous[block] = old.previous[block]
@@ -1680,7 +1887,8 @@ def apply_highlight(
                 item.set_user_highlight(color)
         functions: dict[int, Any] = {}
         painted_instructions: dict[int, int] = {}
-        for address, owner in sorted(instructions.items()):
+        for count, (address, owner) in enumerate(sorted(instructions.items())):
+            check_cancelled(cancelled, count, what)
             if owner not in functions:
                 functions[owner] = _function_at(bv, owner)
             function = functions[owner]
@@ -1712,11 +1920,14 @@ class FrontierAnnotation:
     removed: int
 
 
-def frontier_entries(bv: Any, index: ViewIndex, covered: frozenset[int]) -> list[FrontierEntry]:
+def frontier_entries(
+    bv: Any, index: ViewIndex, covered: frozenset[int], cancelled: Callable[[], bool] | None = None
+) -> list[FrontierEntry]:
     """The frontier of ``covered`` with reach estimates and the address of each block's last instruction."""
     lister = instruction_lister(bv)
     entries = []
-    for entry in index.frontier(covered, reach=True):
+    for count, entry in enumerate(index.frontier(covered, reach=True, cancelled=cancelled)):
+        check_cancelled(cancelled, count, "finding the branches of the frontier")
         end = index.block_end(entry.block)
         listed = lister(entry.block, end) if end is not None else []
         branch = listed[-1][0] if listed else None
@@ -1754,17 +1965,22 @@ def _marker_comments(bv: Any) -> dict[int, str]:
     }
 
 
-def annotate_frontier(bv: Any, entries: Iterable[FrontierEntry], set_name: str) -> FrontierAnnotation:
+def annotate_frontier(
+    bv: Any, entries: Iterable[FrontierEntry], set_name: str, cancelled: Callable[[], bool] | None = None
+) -> FrontierAnnotation:
     """Comment the branch of every frontier block in one undo step.
 
     Frontier comments left by an earlier run that are no longer on the
     frontier are removed; comments not written by Coverage Explorer are never
-    overwritten (those blocks are skipped).
+    overwritten (those blocks are skipped).  When ``cancelled`` stops it, the
+    undo step is reverted and no comment changes.
     """
+    what = "commenting the frontier"
     written: set[int] = set()
     skipped = removed = 0
     with undo_group(bv):
-        for entry in entries:
+        for count, entry in enumerate(entries):
+            check_cancelled(cancelled, count, what)
             address = entry.branch if entry.branch is not None else entry.block
             existing = bv.get_comment_at(address) or ""
             if existing and not existing.startswith(FRONTIER_MARKER):
@@ -1772,7 +1988,8 @@ def annotate_frontier(bv: Any, entries: Iterable[FrontierEntry], set_name: str) 
                 continue
             bv.set_comment_at(address, _frontier_text(entry, set_name))
             written.add(address)
-        for address in sorted(set(_marker_comments(bv)) - written):
+        for count, address in enumerate(sorted(set(_marker_comments(bv)) - written)):
+            check_cancelled(cancelled, count, what)
             bv.set_comment_at(address, "")
             removed += 1
     bv.store_metadata(FRONTIER_KEY, len(written))
@@ -1825,10 +2042,13 @@ class UnanalysedCoverage:
         return len(self.free) + len(self.inside) + len(self.elsewhere)
 
 
-def unanalysed_coverage(bv: Any, index: ViewIndex, profile: CoverageProfile) -> UnanalysedCoverage:
+def unanalysed_coverage(
+    bv: Any, index: ViewIndex, profile: CoverageProfile, cancelled: Callable[[], bool] | None = None
+) -> UnanalysedCoverage:
     """Classify the covered ranges of ``profile`` that lie in no analysed basic block."""
     result = UnanalysedCoverage([], [], [])
-    for start, end in index.outside(profile):
+    for count, (start, end) in enumerate(index.outside(profile)):
+        check_cancelled(cancelled, count, "looking at the coverage outside analysed code")
         if not is_executable(bv, start):
             result.elsewhere.append((start, end))
             continue
@@ -1840,16 +2060,20 @@ def unanalysed_coverage(bv: Any, index: ViewIndex, profile: CoverageProfile) -> 
     return result
 
 
-def create_functions(bv: Any, starts: Iterable[int], index: ViewIndex | None = None) -> tuple[int, int]:
+def create_functions(
+    bv: Any, starts: Iterable[int], index: ViewIndex | None = None, cancelled: Callable[[], bool] | None = None
+) -> tuple[int, int]:
     """Create a user function at each executable address that has none, in one undo step.
 
     With ``index``, addresses inside the address range of a function of the
     index are skipped too: a function there would split that function.
     Returns ``(created, skipped)``; the caller waits for the analysis afterwards.
+    When ``cancelled`` stops it, the undo step is reverted and no function is created.
     """
     created = skipped = 0
     with undo_group(bv):
-        for address in sorted(set(starts))[:MAX_CREATED_FUNCTIONS]:
+        for count, address in enumerate(sorted(set(starts))[:MAX_CREATED_FUNCTIONS]):
+            check_cancelled(cancelled, count, "creating functions")
             known = _function_at(bv, address) is not None or bool(bv.get_basic_blocks_at(address))
             known = known or (index is not None and index.enclosing_function(address) is not None)
             if known or not is_executable(bv, address):
@@ -1888,28 +2112,33 @@ _SKIP_UNKNOWN = "not a basic block of the current analysis"
 
 
 def _block_containing(index: ViewIndex, address: int) -> tuple[int, int] | None:
-    starts = sorted(index.block_starts())
-    position = bisect_left(starts, address + 1) - 1
-    while position >= 0:
-        start = starts[position]
-        end = index.block_end(start) or start
-        if start <= address < max(end, start + 1):
-            return start, max(end, start + 1)
-        if address - start > 1 << 20:
-            break
-        position -= 1
-    return None
+    """``(start, end)`` of the block holding ``address`` (the highest start when blocks overlap), else ``None``.
+
+    An empty block counts as its first byte.  The lookup bisects the index's
+    sorted block starts, so it costs ``O(log blocks)`` per address.
+    """
+    containing = index.blocks_overlapping(address, address + 1)
+    if not containing:
+        return None
+    start = containing[-1]
+    end = index.block_end(start) or start
+    return start, max(end, start + 1)
 
 
 def _export_ranges(
-    coverage_set: CoverageSet, index: ViewIndex, source_format: str
+    coverage_set: CoverageSet,
+    index: ViewIndex,
+    source_format: str,
+    cancelled: Callable[[], bool] | None = None,
 ) -> tuple[list[tuple[int, int]], int]:
     """``(start, end)`` records to export; for text formats ``end`` is ignored.  Also the unknown-block count."""
+    what = "exporting the coverage set"
     profile = coverage_set.profile
     if profile is None:
         ranges = []
         unknown = 0
-        for start in sorted(coverage_set.blocks):
+        for count, start in enumerate(sorted(coverage_set.blocks)):
+            check_cancelled(cancelled, count, what)
             end = index.block_end(start)
             if end is None:
                 unknown += 1
@@ -1918,13 +2147,15 @@ def _export_ranges(
         return ranges, unknown
     if source_format == FORMAT_DRCOV:
         ranges = list(profile.merged_ranges())
-        for address, _ in profile.points():
+        for count, (address, _) in enumerate(profile.points()):
+            check_cancelled(cancelled, count, what)
             block = _block_containing(index, address)
             ranges.append(block if block is not None else (address, address + 1))
         return sorted(set(ranges)), 0
     starts = sorted(index.block_starts())
     addresses: set[int] = set()
-    for start, end in profile.merged_ranges():
+    for count, (start, end) in enumerate(profile.merged_ranges()):
+        check_cancelled(cancelled, count, what)
         addresses.add(start)
         position = bisect_left(starts, start + 1)
         while position < len(starts) and starts[position] < end:
@@ -1934,7 +2165,13 @@ def _export_ranges(
     return [(address, address) for address in sorted(addresses)], 0
 
 
-def export_set(bv: Any, coverage_set: CoverageSet, index: ViewIndex, source_format: str) -> ExportResult:
+def export_set(
+    bv: Any,
+    coverage_set: CoverageSet,
+    index: ViewIndex,
+    source_format: str,
+    cancelled: Callable[[], bool] | None = None,
+) -> ExportResult:
     """A coverage file holding the coverage of ``coverage_set``.
 
     A set loaded from files exports the byte ranges that were recorded (drcov)
@@ -1943,8 +2180,10 @@ def export_set(bv: Any, coverage_set: CoverageSet, index: ViewIndex, source_form
     blocks.  Records below the image base, records more than 4 GiB above it
     (drcov) and blocks no longer in the analysis are left out and counted.
     """
+    what = "exporting the coverage set"
     if source_format not in EXPORT_FORMATS:
         raise AdapterError(f"unknown export format {source_format!r}")
+    check_cancelled(cancelled, 0, what)
     module = binary_module(bv)
     if not module.name:
         # Readers identify modules by the file name in the path, so give them one.
@@ -1953,12 +2192,13 @@ def export_set(bv: Any, coverage_set: CoverageSet, index: ViewIndex, source_form
     if not module.path or module_basename(module.path) != module.name:
         module = Module(module.id, module.name, module.base, module.size, module.name, checksum=module.checksum,
                         timestamp=module.timestamp)
-    ranges, unknown = _export_ranges(coverage_set, index, source_format)
+    ranges, unknown = _export_ranges(coverage_set, index, source_format, cancelled)
     skipped: dict[str, int] = {}
     if unknown:
         skipped[_SKIP_UNKNOWN] = unknown
     blocks: list[Block] = []
-    for start, end in ranges:
+    for count, (start, end) in enumerate(ranges):
+        check_cancelled(cancelled, count, what)
         if start < module.base:
             skipped[_SKIP_BELOW] = skipped.get(_SKIP_BELOW, 0) + 1
             continue
@@ -2092,7 +2332,7 @@ def set_metadata(item: CoverageSet, registry: CoverageRegistry | None = None) ->
             metadata["Files"] = item.files
         metadata["Coverage ranges outside analysed code"] = item.unmapped
         if item.profile is None:
-            metadata["Detail"] = "basic blocks only (stored by an earlier version of Coverage Explorer)"
+            metadata["Detail"] = "basic blocks only (no recorded coverage ranges)"
     elif item.expression:
         try:
             metadata["Grouping"] = format_expression(item.source, explicit=True)

@@ -26,12 +26,14 @@ from typing import Sequence
 from .mapping import BlockMap
 from .models import MAX_U64
 
-__all__ = ["SLIDE_ALIGNMENT", "SlideEstimate", "estimate_slide", "inside_ratio"]
+__all__ = ["SLIDE_ALIGNMENT", "SlideEstimate", "estimate_slide", "inside_ratio", "sample_addresses"]
 
 SLIDE_ALIGNMENT = 0x1000
 MIN_INSIDE = 0.5
 MIN_STARTS = 0.1
 _SAMPLE = 2048
+_SAMPLE_SLICE = 1 << 20
+"""Addresses added to the distinct set per call, so that no single call over millions of addresses holds the GIL."""
 _CANDIDATES = 8
 _BUCKET_LIMIT = 256
 
@@ -45,17 +47,34 @@ class SlideEstimate:
     baseline: float
 
 
-def _sample(addresses: Sequence[int], limit: int = _SAMPLE) -> list[int]:
-    distinct = sorted(set(addresses))
-    if len(distinct) <= limit:
-        return distinct
-    step = len(distinct) / limit
-    return [distinct[int(index * step)] for index in range(limit)]
+def sample_addresses(addresses: Sequence[int], limit: int = _SAMPLE) -> list[int]:
+    """At most ``limit`` evenly spaced values of the sorted distinct ``addresses``.
+
+    The distinct set is built in slices of :data:`_SAMPLE_SLICE` addresses
+    and only the distinct values are sorted.  Compute it once and pass it as
+    ``sample`` to :func:`inside_ratio` and :func:`estimate_slide`, which
+    otherwise sample the addresses themselves.
+    """
+    distinct: set[int] = set()
+    step = _SAMPLE_SLICE
+    for position in range(0, len(addresses), step):
+        distinct.update(addresses[position : position + step])
+    ordered = sorted(distinct)
+    if len(ordered) <= limit:
+        return ordered
+    spacing = len(ordered) / limit
+    return [ordered[int(index * spacing)] for index in range(limit)]
 
 
-def inside_ratio(addresses: Sequence[int], blocks: BlockMap, delta: int = 0) -> float:
-    """Share of ``addresses`` (sampled) that lie inside ``blocks`` once moved by ``delta``."""
-    sample = _sample(addresses)
+def inside_ratio(
+    addresses: Sequence[int], blocks: BlockMap, delta: int = 0, *, sample: Sequence[int] | None = None
+) -> float:
+    """Share of ``addresses`` (sampled) that lie inside ``blocks`` once moved by ``delta``.
+
+    ``sample`` is the result of :func:`sample_addresses` for ``addresses``, when already computed.
+    """
+    if sample is None:
+        sample = sample_addresses(addresses)
     if not sample:
         return 0.0
     inside = sum(1 for address in sample if 0 <= address + delta <= MAX_U64 and address + delta in blocks)
@@ -99,16 +118,19 @@ def estimate_slide(
     blocks: BlockMap,
     *,
     alignment: int = SLIDE_ALIGNMENT,
+    sample: Sequence[int] | None = None,
 ) -> SlideEstimate | None:
     """The best page-aligned slide for ``addresses``, or ``None`` when no candidate is convincing.
 
     ``block_starts`` are the analysed basic-block starts and ``blocks`` their
     extents.  A candidate must also put more than twice as many addresses
-    inside code as leaving the addresses where they are.
+    inside code as leaving the addresses where they are.  ``sample`` is the
+    result of :func:`sample_addresses` for ``addresses``, when already computed.
     """
     if alignment < 1 or alignment & (alignment - 1):
         raise ValueError("alignment must be a power of two")
-    sample = _sample(addresses)
+    if sample is None:
+        sample = sample_addresses(addresses)
     intervals = blocks.intervals
     if not sample or not block_starts or not intervals:
         return None

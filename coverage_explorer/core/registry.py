@@ -28,7 +28,7 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from . import algebra
 from .algebra import is_reserved_name, is_valid_name
-from .errors import CoverageExplorerError, LimitError, ParseError, UnknownSetError
+from .errors import CoverageExplorerError, LimitError, NewerStateError, ParseError, UnknownSetError
 from .index import ViewIndex
 from .models import MAX_U64, is_uint, module_basename
 from .profile import CoverageProfile
@@ -132,8 +132,8 @@ class CoverageSet:
     the number of coverage records that were mapped and ``unmapped`` the
     number of covered address ranges that lie outside every analysed basic
     block.  File sets keep their byte-level ``profile`` (``None`` for sets
-    stored by version 1.0); ``files`` is how many files were combined into
-    the set.  ``block_hits`` maps ``(start, end)`` of a basic block to the
+    stored without byte ranges, i.e. state format 1); ``files`` is how many
+    files were combined into the set.  ``block_hits`` maps ``(start, end)`` of a basic block to the
     number of files of a combined set that reached it, where that is more
     than the profile's depth says (see :meth:`hits`).  Expression sets keep
     the ``expression`` (with the names it was written with) and ``bindings``
@@ -338,13 +338,24 @@ def name_sequence_index(name: str) -> int | None:
     return position - 1
 
 
-_JSON_STRUCTURE = re.compile(r'"(?:[^"\\]|\\.)*"?|[\[\]{}]')
+_JSON_STRING_OR_BRACKET = re.compile(r'"[^"]*"?|[\[\]{}]')
 
 
 def _json_depth_ok(text: str, limit: int) -> bool:
-    """Whether arrays and objects in ``text`` nest at most ``limit`` deep (strings are skipped)."""
+    """Whether arrays and objects in ``text`` nest at most ``limit`` deep (strings are skipped).
+
+    Inside a JSON string every backslash starts a two-character escape, and
+    ``str.replace`` drops the pairs left to right exactly as a tokenizer reads
+    them: without ``\\\\`` and ``\\"`` pairs a string is one run of characters
+    other than ``"``, which the pattern matches without stepping through
+    every character in Python's regular expression engine.  Valid JSON gets
+    the same verdict as from a full tokenizer; invalid JSON is refused by
+    ``json.loads`` afterwards either way.
+    """
+    if "\\" in text:
+        text = text.replace("\\\\", "").replace('\\"', "")
     depth = 0
-    for match in _JSON_STRUCTURE.finditer(text):
+    for match in _JSON_STRING_OR_BRACKET.finditer(text):
         token = match.group()
         if token == "[" or token == "{":
             depth += 1
@@ -678,6 +689,9 @@ class CoverageRegistry:
         if document.get("format") != STATE_FORMAT:
             raise ParseError("stored state has an unknown format")
         version = document.get("version")
+        if isinstance(version, int) and not isinstance(version, bool) and version > STATE_VERSION:
+            # Not corrupt: written by a newer release.  The caller must keep it, not quarantine it.
+            raise NewerStateError(f"stored state version {version} is newer than {STATE_VERSION}")
         if isinstance(version, bool) or version not in (1, STATE_VERSION):
             raise ParseError(f"unsupported stored state version {version!r}")
         current = image_base if is_uint(image_base) else None

@@ -1,12 +1,12 @@
 """Readers and writers for coverage files.
 
 drcov
-    The log written by DynamoRIO's drcov client and by tools that imitate it
-    (Lighthouse's Frida and Pin tools, QEMU's drcov plugin, ...).  Header
-    versions 2 and 3, module table versions 1 to 5 and both binary and text
-    basic-block tables are read.  A binary entry is DynamoRIO's ``bb_entry_t``
-    (``drcovlib.h``): ``uint32 start``, ``uint16 size``, ``uint16 mod_id``,
-    little-endian, 8 bytes.  A 12-byte variant (``uint32 mod_id``,
+    The log written by DynamoRIO's drcov client and by other tools that write
+    the same format (Lighthouse's Frida and Pin tools, QEMU's drcov plugin,
+    ...).  Header versions 2 and 3, module table versions 1 to 5 and both
+    binary and text basic-block tables are read.  A binary entry is
+    DynamoRIO's ``bb_entry_t`` record: ``uint32 start``, ``uint16 size``,
+    ``uint16 mod_id``, little-endian, 8 bytes.  A 12-byte variant (``uint32 mod_id``,
     ``uint32 start``, ``uint16 size``, ``uint16`` zero padding) is recognised
     when the table length is exactly 12 bytes per declared entry and every
     padding field is zero.
@@ -44,9 +44,9 @@ import codecs
 import re
 import struct
 from dataclasses import dataclass, fields
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
-from .errors import LimitError, ParseError
+from .errors import LimitError, ParseError, check_cancelled
 from .models import (
     FORMAT_ADDRESS_LIST,
     FORMAT_DRCOV,
@@ -242,17 +242,52 @@ def _iter_text_lines(text: str, max_length: int) -> Iterator[tuple[int, str]]:
         position = end + 1
 
 
+_DECODE_WINDOW = 1 << 20
+"""Bytes decoded per call, so that decoding a large file never holds the GIL for long."""
+_SCAN_WINDOW = 1 << 20
+"""Bytes searched per regular expression call for data after the text basic block table."""
+
+
 def decode_text(data: bytes | bytearray | memoryview) -> str:
     """Decode a text coverage file: UTF-8 (BOM optional) or UTF-16 with a BOM.
 
-    Undecodable bytes become U+FFFD, so decoding never fails.
+    Undecodable bytes become U+FFFD, so decoding never fails.  The file is
+    decoded in windows of :data:`_DECODE_WINDOW` bytes by an incremental
+    decoder, which carries a character split by a window boundary over to
+    the next window: the result equals decoding the whole file at once.
     """
-    raw = bytes(data) if not isinstance(data, bytes) else data
-    if raw.startswith(codecs.BOM_UTF8):
-        return raw[len(codecs.BOM_UTF8) :].decode("utf-8", "replace")
-    if raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE):
-        return raw.decode("utf-16", "replace")
-    return raw.decode("utf-8", "replace")
+    view = memoryview(data)
+    if view.ndim != 1 or view.itemsize != 1 or not view.c_contiguous:
+        view = memoryview(view.tobytes())
+    head = bytes(view[: len(codecs.BOM_UTF8)])
+    if head.startswith(codecs.BOM_UTF8):
+        encoding, start = "utf-8", len(codecs.BOM_UTF8)
+    elif head.startswith(codecs.BOM_UTF16_LE) or head.startswith(codecs.BOM_UTF16_BE):
+        encoding, start = "utf-16", 0  # the utf-16 decoder consumes the BOM and picks the byte order
+    else:
+        encoding, start = "utf-8", 0
+    decoder = codecs.getincrementaldecoder(encoding)("replace")
+    window = _DECODE_WINDOW
+    parts = [decoder.decode(view[position : position + window]) for position in range(start, len(view), window)]
+    parts.append(decoder.decode(b"", final=True))
+    return "".join(parts)
+
+
+def _non_space_after(data: bytes, position: int) -> bool:
+    """Whether ``data`` holds a non-whitespace byte at or after ``position``.
+
+    Searched in windows of :data:`_SCAN_WINDOW` bytes; the pattern matches a
+    single byte, so the windows need no overlap and the answer equals one
+    search over the whole remainder.
+    """
+    size = len(data)
+    window = _SCAN_WINDOW
+    while position < size:
+        end = min(position + window, size)
+        if _NON_SPACE.search(data, position, end) is not None:
+            return True
+        position = end
+    return False
 
 
 # ------------------------------------------------------------------ drcov
@@ -288,9 +323,16 @@ class _Lines:
 
 
 class _DrcovParser:
-    def __init__(self, data: bytes | bytearray | memoryview, limits: ParseLimits, strict: bool) -> None:
+    def __init__(
+        self,
+        data: bytes | bytearray | memoryview,
+        limits: ParseLimits,
+        strict: bool,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
         self.limits = limits
         self.strict = strict
+        self.cancelled = cancelled
         self.warnings = _Warnings(limits.max_warnings)
         self.reader = ByteReader(data)
         if self.reader.startswith(codecs.BOM_UTF8):
@@ -552,7 +594,7 @@ class _DrcovParser:
         if malformed:
             self.warnings.add(f"skipped {malformed} malformed text basic block entries")
         reader = self.reader
-        if _NON_SPACE.search(reader.data, reader.pos) is not None:
+        if _non_space_after(reader.data, reader.pos):
             self._problem("trailing data after the text basic block table", offset=reader.pos)
         reader.skip(reader.remaining)
 
@@ -568,7 +610,9 @@ class _DrcovParser:
         blocks: list[Block] = []
         append = blocks.append
         unknown = outside = overflow = 0
-        for mod_id, start, size in entries:
+        cancelled = self.cancelled
+        for count, (mod_id, start, size) in enumerate(entries):
+            check_cancelled(cancelled, count, "reading the coverage records")
             target = targets.get(mod_id)
             if target is None:
                 unknown += 1
@@ -598,7 +642,11 @@ def _wide_padding_is_zero(table: memoryview) -> bool:
 
 
 def parse_drcov(
-    data: bytes | bytearray | memoryview, *, limits: ParseLimits = DEFAULT_LIMITS, strict: bool = False
+    data: bytes | bytearray | memoryview,
+    *,
+    limits: ParseLimits = DEFAULT_LIMITS,
+    strict: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> CoverageData:
     """Parse a drcov log.
 
@@ -606,12 +654,13 @@ def parse_drcov(
     table and malformed text-table entries are reported in
     :attr:`CoverageData.warnings` and the readable part is returned; with
     ``strict=True`` they raise :class:`ParseError`.  Structural damage before
-    the basic block table always raises.
+    the basic block table always raises.  ``cancelled`` is asked while the
+    records are read (see :func:`~.errors.check_cancelled`).
     """
     size = _input_size(data)
     if size > limits.max_input_size:
         raise LimitError(f"input of {size} bytes exceeds the limit of {limits.max_input_size} bytes")
-    return _DrcovParser(data, limits, strict).parse()
+    return _DrcovParser(data, limits, strict, cancelled).parse()
 
 
 def _columns_for(table_version: int, windows: bool) -> list[str]:
@@ -649,7 +698,7 @@ def _module_line(module: Module, table_version: int, windows: bool) -> str:
         fields_out.append(f"0x{module.base:016x}")
     if windows:
         fields_out += [f"0x{module.checksum:08x}", f"0x{module.timestamp:08x}"]
-    # DynamoRIO ends the fixed fields with ", " and prints the path as " %s".
+    # In DynamoRIO's logs the fixed fields end with ", " and one more space precedes the path.
     return ", ".join(fields_out) + ",  " + _check_line_text(module.path, "module path") + "\n"
 
 
@@ -730,7 +779,13 @@ def _check_block(block: Block, known: set[int], max_id: int, max_offset: int, ma
 # ---------------------------------------------------------- module+offset
 
 
-def parse_module_offset_text(text: str, *, limits: ParseLimits = DEFAULT_LIMITS, strict: bool = False) -> CoverageData:
+def parse_module_offset_text(
+    text: str,
+    *,
+    limits: ParseLimits = DEFAULT_LIMITS,
+    strict: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+) -> CoverageData:
     """Parse Lighthouse's ``module+offset`` text format.
 
     Each record is ``<module>+<hex offset>`` (split at the last ``+``); the
@@ -744,6 +799,7 @@ def parse_module_offset_text(text: str, *, limits: ParseLimits = DEFAULT_LIMITS,
     blocks: list[Block] = []
     malformed = _Malformed()
     for number, raw in _iter_text_lines(text, limits.max_line_length):
+        check_cancelled(cancelled, number - 1, "reading the coverage records")
         line = raw.strip()
         if not line or line[0] in "#;":
             continue
@@ -844,10 +900,11 @@ def _pair_record(line: str) -> tuple[int, int] | None:
     return None if size is None else (address, size)
 
 
-def _pair_lines(text: str, max_length: int) -> tuple[int, int]:
+def _pair_lines(text: str, max_length: int, cancelled: Callable[[], bool] | None = None) -> tuple[int, int]:
     """``(pair lines, other lines with an address)``; lines without any address are not counted."""
     pairs = others = 0
-    for _, raw in _iter_text_lines(text, max_length):
+    for number, raw in _iter_text_lines(text, max_length):
+        check_cancelled(cancelled, number - 1, "reading the coverage records")
         line, tokens = _address_line(raw)
         if _pair_record(line) is not None:
             pairs += 1
@@ -863,6 +920,7 @@ def parse_address_list(
     name: str = "",
     limits: ParseLimits = DEFAULT_LIMITS,
     strict: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> CoverageData:
     """Parse absolute hexadecimal addresses into records of one module at ``base``.
 
@@ -879,12 +937,13 @@ def parse_address_list(
         raise ValueError(f"base must be an unsigned 64-bit integer, got {base!r}")
     if not isinstance(name, str):
         raise TypeError("name must be a str")
-    pair_lines, other_lines = _pair_lines(text, limits.max_line_length)
+    pair_lines, other_lines = _pair_lines(text, limits.max_line_length, cancelled)
     sized = pair_lines > 0 and other_lines == 0
     blocks: list[Block] = []
     malformed = _Malformed()
     below = 0
     for number, raw in _iter_text_lines(text, limits.max_line_length):
+        check_cancelled(cancelled, number - 1, "reading the coverage records")
         line, tokens = _address_line(raw)
         records: list[tuple[int, int]] = []
         pair = _pair_record(line) if sized else None
@@ -990,10 +1049,13 @@ def parse_coverage(
     source_format: str | None = None,
     limits: ParseLimits = DEFAULT_LIMITS,
     strict: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> CoverageData:
     """Parse a coverage file of any supported format (detected when not given).
 
-    ``base`` and ``name`` describe the module of an address list.
+    ``base`` and ``name`` describe the module of an address list.  ``cancelled``
+    is asked while the records are read; when it returns true,
+    :class:`~.errors.OperationCancelled` is raised (see :func:`~.errors.check_cancelled`).
     """
     size = _input_size(data)
     if size > limits.max_input_size:
@@ -1003,8 +1065,8 @@ def parse_coverage(
     if source_format not in FORMATS:
         raise ValueError(f"unknown coverage format {source_format!r}")
     if source_format == FORMAT_DRCOV:
-        return parse_drcov(data, limits=limits, strict=strict)
+        return parse_drcov(data, limits=limits, strict=strict, cancelled=cancelled)
     text = decode_text(data)
     if source_format == FORMAT_MODULE_OFFSET:
-        return parse_module_offset_text(text, limits=limits, strict=strict)
-    return parse_address_list(text, base, name=name, limits=limits, strict=strict)
+        return parse_module_offset_text(text, limits=limits, strict=strict, cancelled=cancelled)
+    return parse_address_list(text, base, name=name, limits=limits, strict=strict, cancelled=cancelled)

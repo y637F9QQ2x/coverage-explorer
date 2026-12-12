@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import random
+import time
 
 import pytest
 
 from coverage_explorer.core.algebra import format_expression, parse
-from coverage_explorer.core.errors import LimitError, ParseError, UnknownSetError
+from coverage_explorer.core.errors import LimitError, NewerStateError, ParseError, UnknownSetError
 from coverage_explorer.core.index import ViewIndex
 from coverage_explorer.core.models import MAX_U64
 from coverage_explorer.core.profile import CoverageProfile
@@ -189,6 +192,68 @@ def test_brackets_inside_strings_do_not_count_as_nesting():
     assert CoverageRegistry.from_json(registry.to_json()).get("A").source == "[" * 50 + '"\\' + "{" * 50
 
 
+def _depth(value: object) -> int:
+    if isinstance(value, list):
+        return 1 + max((_depth(item) for item in value), default=0)
+    if isinstance(value, dict):
+        return 1 + max((_depth(item) for item in value.values()), default=0)
+    return 0
+
+
+_TRICKY_TEXT = ["[", "]", "{", "}", '"', "\\", '\\"', '"\\', "\\\\", "\\n", "é", " ", "x", " ", ",", ":"]
+
+
+def _random_json(rng: random.Random, depth: int = 0) -> object:
+    choice = rng.randrange(6 if depth < 7 else 3)
+    if choice == 0:
+        return "".join(rng.choice(_TRICKY_TEXT) for _ in range(rng.randint(0, 8)))
+    if choice == 1:
+        return rng.choice([0, -1, 1.5, True, None, 10**20])
+    if choice == 2:
+        return ""
+    if choice == 3:
+        return [_random_json(rng, depth + 1) for _ in range(rng.randint(0, 3))]
+    keys = ["".join(rng.choice(_TRICKY_TEXT) for _ in range(rng.randint(0, 4))) for _ in range(rng.randint(0, 3))]
+    return {key: _random_json(rng, depth + 1) for key in keys}
+
+
+def test_the_nesting_check_agrees_with_the_parsed_depth():
+    from coverage_explorer.core.registry import _json_depth_ok
+
+    rng = random.Random(5)
+    for _ in range(3000):
+        document = _random_json(rng)
+        text = json.dumps(document, ensure_ascii=rng.random() < 0.5, indent=rng.choice([None, 1]))
+        depth = _depth(json.loads(text))
+        for limit in range(10):
+            assert _json_depth_ok(text, limit) == (depth <= limit), (text, limit)
+    # Escapes next to quotes and brackets: an escaped quote never ends a string, an escaped backslash does not
+    # escape the closing quote.
+    assert _json_depth_ok(json.dumps(['\\', '"[[[', "\\\\\\", '\\"{{']), 1)
+    assert not _json_depth_ok(json.dumps([['\\'], '"']), 1)
+
+
+@pytest.mark.skipif(not os.environ.get("COVERAGE_EXPLORER_PERF"), reason="set COVERAGE_EXPLORER_PERF=1 to run")
+@pytest.mark.parametrize("body", ["a" * (64 << 20), '\\"' * (32 << 20)])
+def test_large_crafted_states_are_refused_quickly(body):
+    text = '"' + body + '"'  # one huge string: a valid JSON document, but not a stored state
+    started = time.perf_counter()
+    with pytest.raises(ParseError):
+        CoverageRegistry.from_json(text)
+    assert time.perf_counter() - started < 3
+
+
+def test_a_state_of_a_newer_version_is_told_apart_from_a_corrupt_one():
+    newer = json.dumps({"format": STATE_FORMAT, "version": STATE_VERSION + 1, "sets": []})
+    with pytest.raises(NewerStateError, match="newer than") as raised:
+        CoverageRegistry.from_json(newer)
+    assert isinstance(raised.value, ParseError)  # callers that only know ParseError still refuse it
+    for version in (0, "2", True, None, 1.5, -3):
+        with pytest.raises(ParseError) as raised:
+            CoverageRegistry.from_json(json.dumps({"format": STATE_FORMAT, "version": version, "sets": []}))
+        assert not isinstance(raised.value, NewerStateError), version
+
+
 def test_state_that_could_not_be_read_back_is_never_written(monkeypatch):
     from coverage_explorer.core import registry as registry_module
 
@@ -323,7 +388,7 @@ def test_refresh_maps_sets_onto_a_new_analysis():
 
 def test_refresh_keeps_sets_it_cannot_recompute():
     registry = _expression_registry()
-    registry.add(CoverageSet("D", frozenset({0x9999})))  # stored by version 1.0: no profile
+    registry.add(CoverageSet("D", frozenset({0x9999})))  # basic blocks only (state format 1): no profile
     registry.add(CoverageSet("E", frozenset({0x1000}), KIND_EXPRESSION, "A - Q", expression="A - Q",
                              bindings=(("A", 1), ("Q", 77))))
     registry.add(CoverageSet("F", frozenset({5}), KIND_EXPRESSION, "~A", expression="~A", bindings=(("A", 1),)))

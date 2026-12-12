@@ -7,7 +7,7 @@ import random
 import pytest
 
 from coverage_explorer.core.mapping import BlockMap
-from coverage_explorer.core.slide import SlideEstimate, estimate_slide, inside_ratio
+from coverage_explorer.core.slide import SlideEstimate, estimate_slide, inside_ratio, sample_addresses
 
 
 def _image(rng: random.Random, base: int = 0x140000000, blocks: int = 400) -> list[tuple[int, int]]:
@@ -94,6 +94,44 @@ def test_addresses_that_never_hit_a_block_start_are_not_shifted():
     # Addresses inside blocks but never on a block start: a shifted copy of them is not a convincing trace.
     inner = [start + 2 + 0x7FF000000000 for start, end in blocks if end - start > 4]
     assert estimate_slide(inner, starts, BlockMap(blocks)) is None
+
+
+def _sample_at_once(addresses, limit=2048):
+    """The sample as one sorted(set()) over every address: what the sliced build must reproduce."""
+    distinct = sorted(set(addresses))
+    if len(distinct) <= limit:
+        return distinct
+    step = len(distinct) / limit
+    return [distinct[int(index * step)] for index in range(limit)]
+
+
+@pytest.mark.parametrize("slice_size", [1, 3, 1 << 20])
+def test_the_sample_is_built_in_slices_with_the_same_result(monkeypatch, slice_size):
+    from coverage_explorer.core import slide
+
+    monkeypatch.setattr(slide, "_SAMPLE_SLICE", slice_size)
+    rng = random.Random(slice_size)
+    for size in (0, 1, 5, 2047, 2048, 2049, 5000):
+        addresses = [rng.randrange(0, 1 << 20) for _ in range(size)] * rng.choice([1, 2])
+        assert sample_addresses(addresses) == _sample_at_once(addresses)
+        assert sample_addresses(addresses, limit=7) == _sample_at_once(addresses, limit=7)
+
+
+def test_a_precomputed_sample_gives_the_same_answers():
+    rng = random.Random(10)
+    for _ in range(20):
+        blocks = _image(rng, blocks=300)
+        starts = [start for start, _ in blocks]
+        slide = rng.choice([0, 0x10000, -0x7000, 0x7FF0_0000_0000])
+        trace = [start + slide for start, _ in rng.sample(blocks, rng.randint(0, 200))]
+        trace += [rng.randrange(0x10000000, 0x20000000) for _ in range(rng.randint(0, 100))]
+        block_map = BlockMap(blocks)
+        sample = sample_addresses(trace)
+        assert inside_ratio(trace, block_map, sample=sample) == inside_ratio(trace, block_map)
+        assert inside_ratio(trace, block_map, 0x1000, sample=sample) == inside_ratio(trace, block_map, 0x1000)
+        assert estimate_slide(trace, starts, block_map, sample=sample) == estimate_slide(trace, starts, block_map)
+    # The keyword only replaces the sampling: the positional calls of other callers keep working.
+    assert inside_ratio([0x10], BlockMap([(0x10, 0x20)]), 0) == 1.0
 
 
 def test_a_shift_must_beat_leaving_the_addresses_alone():

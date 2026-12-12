@@ -22,7 +22,8 @@ from typing import Any, Callable, Iterator
 FAKE = True
 
 # ----------------------------------------------------------------- enums
-# Values copied from binaryninja/enums.py.
+# Member names and numbers of the public Binary Ninja Python API enumerations the plugin uses (an interface
+# the plugin must match, not code); test_api_conformance.py checks them against an installed Binary Ninja.
 
 
 class HighlightColorStyle(enum.IntEnum):

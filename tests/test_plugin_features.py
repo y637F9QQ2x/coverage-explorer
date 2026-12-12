@@ -10,6 +10,7 @@ from samples import ALL_BLOCKS, LOOP_BLOCKS, VIEW_BASE, view_drcov
 
 from coverage_explorer import bn_adapter as adapter
 from coverage_explorer import plugin
+from coverage_explorer.core.errors import LimitError
 from coverage_explorer.core.registry import KIND_EXPRESSION, CoverageRegistry, CoverageSet
 
 GREEN = bn.HighlightStandardColor.GreenHighlightColor
@@ -234,6 +235,48 @@ def test_highlight_reports_partial_blocks_replacements_and_empty_sets(view, tmp_
     assert "Set E covers no basic block" in last_text() and adapter.load_registry(view).highlight.set_name == "A"
 
 
+def _paint(view) -> tuple[dict[int, object], dict[tuple[int, int], object]]:
+    """Every block colour and every instruction colour of the view."""
+    blocks = {block.start: adapter.color_spec(block.highlight) for block in view.all_blocks()}
+    instructions = {
+        (function.start, address): adapter.color_spec(color)
+        for function in view.functions
+        for address, color in function.instr_highlights.items()
+        if adapter.color_spec(color) != adapter._NO_SPEC
+    }
+    return blocks, instructions
+
+
+def _saving_fails(monkeypatch) -> None:
+    def full(bv, registry):
+        raise LimitError("the coverage sets need 300000000 characters; the limit is 268435456")
+
+    monkeypatch.setattr(adapter, "save_registry", full)
+
+
+def test_a_failed_save_removes_the_highlight_it_would_have_recorded(view, tmp_path, monkeypatch):
+    view.get_basic_blocks_starting_at(0x402000)[0].set_user_highlight(RED)
+    view.get_function_at(0x401000).set_user_instr_highlight(0x401004, bn.HighlightStandardColor.BlueHighlightColor)
+    adapter.open_state(view)  # the (empty) state already matches the analysis: only the new set needs saving
+    before, stored = _paint(view), view.metadata
+    _saving_fails(monkeypatch)
+    # A partly executed block (instruction highlights) and whole blocks, highlighted on load.
+    load(view, tmp_path, "a.drcov", [(0x1000, 6), (0x2000, 0x18)])
+    assert "the limit is 268435456" in errors()[-1]
+    assert _paint(view) == before  # no orphan paint: every block and instruction has its colour from before
+    assert view.metadata == stored and len(adapter.load_registry(view)) == 0  # the stored state is unchanged
+    assert view.transactions == ["commit", "commit"]  # painted, then removed again: two undo steps
+
+
+def test_a_command_without_a_highlight_keeps_the_older_highlight_when_its_save_fails(view, tmp_path, monkeypatch):
+    load(view, tmp_path, "a.drcov", [(0x1000, 0x10)])
+    painted = _paint(view)
+    _saving_fails(monkeypatch)
+    bn.Settings().set_bool(plugin.SETTING_AUTO_HIGHLIGHT, False)
+    load(view, tmp_path, "b.drcov", [(0x3000, 0x20)])  # nothing painted by this command
+    assert "the limit is" in errors()[-1] and _paint(view) == painted  # set A's highlight is not touched
+
+
 def test_heat_map_setting(view, tmp_path):
     bn.Settings().set_string(plugin.SETTING_STYLE, plugin.STYLE_HEAT)
     assert plugin._style(view) == "heat"
@@ -341,7 +384,7 @@ def test_create_functions_needs_executable_code_and_ranges(view, tmp_path, monke
     run("Create Functions at Unanalysed Coverage...", view)
     assert "are not in executable segments; no function was created" in last_text()
     registry = adapter.load_registry(view)
-    registry.add(CoverageSet("old", frozenset({0x401000})))  # stored by version 1.0
+    registry.add(CoverageSet("old", frozenset({0x401000})))  # basic blocks only (state format 1)
     adapter.save_registry(view, registry)
     bn.queue_answers("get_choice_input", 1)
     run("Create Functions at Unanalysed Coverage...", view)

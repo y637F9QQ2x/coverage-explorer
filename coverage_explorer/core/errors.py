@@ -3,23 +3,49 @@
 Failures caused by untrusted input (coverage files, set expressions, stored
 state) are reported as :class:`ParseError` or one of its subclasses.  Wrong
 argument types and other programming errors raise ``TypeError`` or
-``ValueError`` as usual.
+``ValueError`` as usual.  Long loops take an optional ``cancelled`` callable
+and raise :class:`OperationCancelled` when it returns true (see
+:func:`check_cancelled`).
 """
 
 from __future__ import annotations
 
+from typing import Callable
+
 __all__ = [
+    "CANCEL_CHECK_INTERVAL",
     "CoverageExplorerError",
     "EvaluationError",
     "ExpressionError",
     "LimitError",
+    "NewerStateError",
+    "OperationCancelled",
     "ParseError",
     "UnknownSetError",
+    "check_cancelled",
 ]
+
+CANCEL_CHECK_INTERVAL = 256
+"""Long loops ask whether they were cancelled once per this many items."""
 
 
 class CoverageExplorerError(Exception):
     """Base class of every error raised on purpose by Coverage Explorer."""
+
+
+class OperationCancelled(CoverageExplorerError):
+    """The user cancelled the operation."""
+
+
+def check_cancelled(cancelled: Callable[[], bool] | None, count: int, what: str) -> None:
+    """Raise :class:`OperationCancelled` when ``cancelled()`` is true.
+
+    ``count`` is the number of items done so far; ``cancelled`` is asked for
+    the first item and then once every :data:`CANCEL_CHECK_INTERVAL` items.
+    ``what`` completes the message ``cancelled while ...``.
+    """
+    if cancelled is not None and count % CANCEL_CHECK_INTERVAL == 0 and cancelled():
+        raise OperationCancelled(f"cancelled while {what}")
 
 
 class ParseError(CoverageExplorerError, ValueError):
@@ -46,6 +72,10 @@ class ParseError(CoverageExplorerError, ValueError):
 
 class LimitError(ParseError):
     """The input exceeds a hard safety limit (size, count or length)."""
+
+
+class NewerStateError(ParseError):
+    """Stored state was written by a newer version of Coverage Explorer: it is not corrupt, only unreadable here."""
 
 
 class ExpressionError(ParseError):

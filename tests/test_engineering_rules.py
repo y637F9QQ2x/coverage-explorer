@@ -118,6 +118,7 @@ DANGEROUS_MODULES = {
     "ftplib",
     "smtplib",
     "telnetlib",
+    "xmlrpc",
     "requests",
     "pickle",
     "marshal",
@@ -125,22 +126,98 @@ DANGEROUS_MODULES = {
     "ctypes",
     "multiprocessing",
     "webbrowser",
+    "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {
+    "system", "popen", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+    "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe", "posix_spawn", "posix_spawnp",
+    "startfile", "fork", "forkpty", "remove", "unlink", "rmdir", "removedirs",
+}
+DELETE_ALLOWED = {(os.path.join(PACKAGE, "bn_adapter.py"), "_remove_own_temporary")}
+"""The one deletion: the helper that removes the temporary file a write_file call created itself (O_EXCL)."""
+
+
+def _functions_with_calls(tree: ast.AST):
+    """``(function name, call)`` for every call, once per function that encloses it (nested ones included)."""
+    for function in [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call):
+                yield function.name, node
+
+
+def _os_call(node: ast.Call) -> str:
+    """The name of the dangerous ``os`` function ``node`` calls, else ``""``."""
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
+        return func.attr if func.attr in DANGEROUS_OS else ""
+    return ""
+
+
+def _violations(tree: ast.AST, path: str) -> list[str]:
+    """Dynamic code, processes, network and file deletions in ``tree`` (the source at ``path``)."""
+    found = []
+    for level, module, _ in _imports(tree):
+        if not level and module.split(".")[0] in DANGEROUS_MODULES:
+            found.append(f"{_rel(path)} imports {module}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in DANGEROUS_CALLS:
+                found.append(f"{_rel(path)}:{node.lineno} calls {func.id}")
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.attr in ("unlink", "rmtree"):
+                found.append(f"{_rel(path)}:{node.lineno} deletes files with {func.value.id}.{func.attr}")
+    inside: set[int] = set()
+    for name, node in _functions_with_calls(tree):
+        called = _os_call(node)
+        if called:
+            inside.add(id(node))
+            if (path, name) not in DELETE_ALLOWED:
+                found.append(f"{_rel(path)}:{node.lineno} calls os.{called} in {name}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _os_call(node) and id(node) not in inside:
+            found.append(f"{_rel(path)}:{node.lineno} calls os.{_os_call(node)} outside any function")
+    return found
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
-    tree = _tree(path)
-    for level, module, _ in _imports(tree):
-        assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name):
-                assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+    """No dynamic code, processes, network or file deletions (but the one allowed in DELETE_ALLOWED)."""
+    assert _violations(_tree(path), path) == []
+
+
+def test_the_deletion_check_allows_only_the_own_temporary_helper():
+    adapter = os.path.join(PACKAGE, "bn_adapter.py")
+    allowed = "import os\ndef _remove_own_temporary(temporary):\n    os.remove(temporary.path)\n"
+    assert _violations(ast.parse(allowed), adapter) == []
+    for source in (
+        # unlink is refused even where removal is allowed
+        "import os\ndef _remove_own_temporary(temporary):\n    os.unlink(temporary.path)\n",
+        "import os\ndef write_file(path):\n    os.remove(path)\n",  # write_file deletes only through the helper
+        "import os\ndef export(path):\n    os.remove(path)\n",
+        "import os\ndef _remove_own_temporary(temporary):\n    def later():\n        os.remove(temporary.path)\n",
+        "import os\nos.remove('x')\n",
+        "import shutil\ndef clean(path):\n    shutil.rmtree(path)\n",
+        "import pathlib\ndef clean(path):\n    path.unlink()\n",
+        "import os\ndef run():\n    os.posix_spawn('x', [], {})\n",
+        "import asyncio\n",
+        "from xmlrpc import client\n",
+    ):
+        assert _violations(ast.parse(source), adapter), source
+    other = os.path.join(PACKAGE, "plugin.py")
+    assert _violations(ast.parse(allowed), other)  # the exception names one function of one file
+
+
+def test_the_only_deletion_is_the_own_temporary_helper_and_write_file_uses_it():
+    deleting = set()
+    for path in PACKAGE_FILES:
+        for name, node in _functions_with_calls(_tree(path)):
+            if _os_call(node) in ("remove", "unlink", "rmdir", "removedirs"):
+                deleting.add((path, name))
+    assert deleting == DELETE_ALLOWED  # exactly one function deletes files, and it is the allowlisted helper
+    adapter = _tree(os.path.join(PACKAGE, "bn_adapter.py"))
+    (write_file,) = [node for node in adapter.body if isinstance(node, ast.FunctionDef) and node.name == "write_file"]
+    called = {node.func.id for node in ast.walk(write_file) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    assert "_remove_own_temporary" in called and "_create_own_temporary" in called
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

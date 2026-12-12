@@ -146,6 +146,25 @@ def _csv_cell(text: str, sanitize: bool) -> str:
     return text
 
 
+class _RowWriter:
+    """``csv.writer`` that quotes every field of a row holding a carriage return or line feed.
+
+    With ``lineterminator="\\n"``, Python 3.10's minimal quoting quotes only
+    the line terminator's own characters, so a bare ``\\r`` in a field (a
+    function name may hold one) is written unquoted and the CSV no longer
+    reads back.  Python 3.11+ quotes it; quoting such rows in full gives the
+    same, valid CSV on every version.
+    """
+
+    def __init__(self, stream: io.StringIO) -> None:
+        self._minimal = csv.writer(stream, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+        self._quoted = csv.writer(stream, lineterminator="\n", quoting=csv.QUOTE_ALL)
+
+    def writerow(self, row: Sequence[object]) -> None:
+        breaks = any("\r" in text or "\n" in text for text in map(str, row))
+        (self._quoted if breaks else self._minimal).writerow(row)
+
+
 def _optional(value: int | None) -> str | int:
     return "" if value is None else value
 
@@ -171,7 +190,7 @@ def to_csv(rows: Iterable[FunctionRow], *, sanitize: bool = True) -> str:
     untouched function).
     """
     buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+    writer = _RowWriter(buffer)
     writer.writerow(CSV_COLUMNS)
     for row in sorted_rows(rows):
         writer.writerow(
@@ -533,7 +552,7 @@ def frontier_to_markdown(
 def frontier_to_csv(entries: Iterable[FrontierEntry], *, sanitize: bool = True) -> str:
     """One line per frontier edge: block, branch, function, uncovered successor and reach estimates."""
     buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+    writer = _RowWriter(buffer)
     writer.writerow(FRONTIER_CSV_COLUMNS)
     for entry in _frontier_order(entries, False):
         counts = entry.reachable or ("",) * len(entry.uncovered_successors)

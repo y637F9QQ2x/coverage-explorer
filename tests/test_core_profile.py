@@ -9,7 +9,7 @@ import pytest
 from coverage_explorer.core.errors import LimitError, ParseError
 from coverage_explorer.core.mapping import BlockMap
 from coverage_explorer.core.models import MAX_U64
-from coverage_explorer.core.profile import MAX_PROFILE_ITEMS, CoverageProfile, merge_intervals
+from coverage_explorer.core.profile import MAX_PROFILE_ITEMS, CoverageProfile, ProfileUnion, merge_intervals
 
 
 def test_merge_intervals():
@@ -65,6 +65,49 @@ def test_union_counts_the_profiles_that_cover_each_byte():
     assert combined.ranges() == [(0, 5, 1), (5, 10, 2), (10, 15, 1)]
     assert combined.points() == [(50, 2), (60, 1)]
     assert first.flattened().ranges() == [(0, 10, 1)] and first.flattened().points() == [(50, 1)]
+
+
+def _union_by_byte_map(profiles: list[CoverageProfile]) -> tuple[list[tuple[int, int, int]], list[tuple[int, int]]]:
+    """Reference: how many profiles cover each byte, as maximal runs of equal depth, and the point counts."""
+    depth = [0] * 128
+    counts: dict[int, int] = {}
+    for profile in profiles:
+        for start, end in profile.merged_ranges():
+            for byte in range(start, end):
+                depth[byte] += 1
+        for address, _ in profile.points():
+            counts[address] = counts.get(address, 0) + 1
+    runs: list[tuple[int, int, int]] = []
+    for byte, value in enumerate(depth):
+        if not value:
+            continue
+        if runs and runs[-1][1] == byte and runs[-1][2] == value:
+            runs[-1] = (runs[-1][0], byte + 1, value)
+        else:
+            runs.append((byte, byte + 1, value))
+    return runs, sorted(counts.items())
+
+
+def test_a_running_union_equals_the_union_of_all_profiles():
+    rng = random.Random(9)
+    for _ in range(300):
+        profiles = []
+        for _ in range(rng.randint(0, 6)):
+            records = []
+            for _ in range(rng.randint(0, 6)):
+                start = rng.randrange(0, 100)
+                records.append((start, start if rng.random() < 0.3 else min(120, start + rng.randint(1, 12))))
+            profiles.append(CoverageProfile.from_records(records))
+        running = ProfileUnion()
+        for profile in profiles:
+            running.add(profile)
+        result = running.result()
+        assert result == CoverageProfile.union(profiles) == CoverageProfile.union(reversed(profiles))
+        assert (result.ranges(), result.points()) == _union_by_byte_map(profiles)
+        assert running.result() == result  # asking again changes nothing
+    with pytest.raises(TypeError):
+        ProfileUnion().add([(0, 4)])  # type: ignore[arg-type]
+    assert ProfileUnion().result() == CoverageProfile()
 
 
 def test_outside_subtracts_the_analysed_blocks():

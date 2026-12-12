@@ -27,7 +27,7 @@ from .errors import LimitError, ParseError
 from .mapping import BlockMap
 from .models import MAX_U64, is_uint
 
-__all__ = ["MAX_PROFILE_ITEMS", "CoverageProfile", "merge_intervals"]
+__all__ = ["MAX_PROFILE_ITEMS", "CoverageProfile", "ProfileUnion", "merge_intervals"]
 
 MAX_PROFILE_ITEMS = 1 << 24
 _END = MAX_U64 + 1
@@ -106,15 +106,10 @@ class CoverageProfile:
     @classmethod
     def union(cls, profiles: Iterable[CoverageProfile]) -> CoverageProfile:
         """Combination of several profiles whose depth counts the profiles covering each byte."""
-        events: Counter[int] = Counter()
-        points: Counter[int] = Counter()
+        combined = ProfileUnion()
         for profile in profiles:
-            for start, end in profile.merged_ranges():
-                events[start] += 1
-                events[end] -= 1
-            for address in profile._points:
-                points[address] += 1
-        return cls(_sweep(events), sorted(points.items()))
+            combined.add(profile)
+        return combined.result()
 
     # -- basic properties
 
@@ -316,6 +311,36 @@ class CoverageProfile:
             points.append((address, count))
             position = address
         return cls(ranges, points)
+
+
+class ProfileUnion:
+    """:meth:`CoverageProfile.union` one profile at a time.
+
+    Only the depth changes at range boundaries and the point counts are kept,
+    not the profiles added, so many large profiles can be combined while each
+    is released right after it was added.  :meth:`result` gives the same
+    profile as :meth:`CoverageProfile.union` of everything added so far.
+    """
+
+    __slots__ = ("_events", "_points")
+
+    def __init__(self) -> None:
+        self._events: Counter[int] = Counter()
+        self._points: Counter[int] = Counter()
+
+    def add(self, profile: CoverageProfile) -> None:
+        """Count ``profile`` once for every byte and address it covers."""
+        if not isinstance(profile, CoverageProfile):
+            raise TypeError("expected a CoverageProfile")
+        events = self._events
+        for start, end in profile.merged_ranges():
+            events[start] += 1
+            events[end] -= 1
+        self._points.update(profile._points)
+
+    def result(self) -> CoverageProfile:
+        """The combined profile: its depth is the number of added profiles covering each byte or address."""
+        return CoverageProfile(_sweep(self._events), sorted(self._points.items()))
 
 
 def _sweep(events: Counter[int]) -> list[tuple[int, int, int]]:

@@ -8,6 +8,7 @@ traceback.  Every command that changes something says what it did.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -329,6 +330,25 @@ def _cancelled(task: Any) -> Callable[[], bool]:
     return lambda: bool(task.cancelled)
 
 
+def _phase(task: Any, text: str) -> None:
+    """Show what the task is doing now (the progress text of the background task)."""
+    task.progress = f"{TITLE}: {text}"
+
+
+def _save_after_highlight(bv: Any, registry: Any) -> None:
+    """Save ``registry`` after this command painted a highlight; when the save fails, remove that paint.
+
+    Otherwise the blocks would stay painted while the stored state lacks the
+    record of the highlight, so Clear Highlight could not remove it.
+    """
+    try:
+        adapter.save_registry(bv, registry)
+    except Exception:
+        with contextlib.suppress(Exception):
+            adapter.clear_highlight(bv, registry)
+        raise
+
+
 def _highlight_note(result: adapter.HighlightResult, name: str) -> str:
     text = f"Highlighted {result.blocks} basic blocks of set {name}"
     if result.instructions:
@@ -367,7 +387,7 @@ def load_coverage_file(bv: Any) -> None:
 
     def work(task: Any) -> None:
         _prepare(bv, task, wait)
-        task.progress = f"{TITLE}: loading {os.path.basename(path)}"
+        _phase(task, f"loading {os.path.basename(path)}")
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
             result = adapter.load_coverage(
@@ -388,10 +408,14 @@ def load_coverage_file(bv: Any) -> None:
             item = registry.add(result.coverage_set)
             result.coverage_set = item
             if auto:
+                _phase(task, f"highlighting set {item.name}")
                 adapter.apply_highlight(
-                    bv, registry, item.name, color, index=index, style=style, lister=adapter.instruction_lister(bv)
+                    bv, registry, item.name, color, index=index, style=style, lister=adapter.instruction_lister(bv),
+                    cancelled=_cancelled(task),
                 )
-            adapter.save_registry(bv, registry)
+                _save_after_highlight(bv, registry)
+            else:
+                adapter.save_registry(bv, registry)
         adapter.log_info(f"loaded {path} as set {item.name}: {len(item.blocks)} covered blocks")
         adapter.show_report(bv, f"Coverage set {item.name}", adapter.describe_load(result, rows))
 
@@ -417,9 +441,10 @@ def load_coverage_directory(bv: Any) -> None:
         _prepare(bv, task, wait)
 
         def progress(text: str) -> None:
-            task.progress = f"{TITLE}: {text}"
+            _phase(task, text)
 
         with adapter.state_lock(bv):
+            _phase(task, "reading the analysis")
             registry, index = adapter.open_state(bv, _cancelled(task))
             result = adapter.load_directory(
                 bv,
@@ -433,11 +458,14 @@ def load_coverage_directory(bv: Any) -> None:
             )
             result.sets = [registry.add(item) for item in result.sets]
             if auto and combine and result.sets:
+                _phase(task, f"highlighting set {result.sets[0].name}")
                 adapter.apply_highlight(
                     bv, registry, result.sets[0].name, color, index=index, style=style,
-                    lister=adapter.instruction_lister(bv),
+                    lister=adapter.instruction_lister(bv), cancelled=_cancelled(task),
                 )
-            adapter.save_registry(bv, registry)
+                _save_after_highlight(bv, registry)
+            else:
+                adapter.save_registry(bv, registry)
         adapter.log_info(f"loaded {result.loaded} of {len(result.files)} files from {directory}")
         adapter.show_report(bv, "Coverage directory", adapter.describe_directory_load(result, rows))
 
@@ -494,12 +522,20 @@ def combine_coverage_sets(bv: Any) -> None:
                 )
             )
             if auto and item.blocks:
-                adapter.apply_highlight(bv, registry, item.name, color, index=index, style=style)
-            adapter.save_registry(bv, registry)
+                _phase(task, f"highlighting set {item.name}")
+                adapter.apply_highlight(
+                    bv, registry, item.name, color, index=index, style=style, cancelled=_cancelled(task)
+                )
+                _save_after_highlight(bv, registry)
+            else:
+                adapter.save_registry(bv, registry)
         adapter.log_info(f"set {item.name} = {source}: {len(item.blocks)} blocks")
         notes = [] if item.blocks else [f"the result is empty: no basic block is in {source}"]
+        _phase(task, f"building the report of set {item.name}")
         markdown = to_markdown(
-            index.function_rows(item.blocks, detail=True, instructions=adapter.instruction_lister(bv)),
+            index.function_rows(
+                item.blocks, detail=True, instructions=adapter.instruction_lister(bv), cancelled=_cancelled(task)
+            ),
             title=f"Coverage set {item.name} = {source}",
             metadata=adapter.set_metadata(item, registry),
             limit=rows,
@@ -552,10 +588,12 @@ def highlight_coverage_set(bv: Any) -> None:
             if not item.blocks:
                 _done(f"Set {name} covers no basic block of the current analysis; nothing was highlighted.")
                 return
+            _phase(task, f"highlighting set {name}")
             result = adapter.apply_highlight(
-                bv, registry, name, color, index=index, style=style, lister=adapter.instruction_lister(bv)
+                bv, registry, name, color, index=index, style=style, lister=adapter.instruction_lister(bv),
+                cancelled=_cancelled(task),
             )
-            adapter.save_registry(bv, registry)
+            _save_after_highlight(bv, registry)
         restored = f" The previous highlight was removed from {result.restored} blocks." if result.restored else ""
         _done(_highlight_note(result, name) + restored + " Edit > Undo reverts it.")
 
@@ -567,7 +605,7 @@ def clear_highlight(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry = adapter.load_registry(bv)
             name = registry.highlight.set_name if registry.highlight is not None else ""
-            count = adapter.clear_highlight(bv, registry)
+            count = adapter.clear_highlight(bv, registry, _cancelled(task))
             adapter.save_registry(bv, registry)
         if not count:
             _done("Nothing is highlighted by Coverage Explorer any more.")
@@ -578,13 +616,14 @@ def clear_highlight(bv: Any) -> None:
     _start("clearing the highlight", work)
 
 
-def _report_rows(bv: Any, index: Any, item: Any) -> list[Any]:
+def _report_rows(bv: Any, index: Any, item: Any, cancelled: Callable[[], bool] | None = None) -> list[Any]:
     return index.function_rows(
         item.blocks,
         profile=item.profile,
         instructions=adapter.instruction_lister(bv),
         detail=True,
         block_hits=item.block_hits,
+        cancelled=cancelled,
     )
 
 
@@ -598,8 +637,9 @@ def show_coverage_report(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
         item = registry.get(name)
+        _phase(task, f"building the report of set {name}")
         markdown = to_markdown(
-            _report_rows(bv, index, item),
+            _report_rows(bv, index, item, _cancelled(task)),
             title=f"Coverage report: {item.name}",
             metadata=adapter.set_metadata(item, registry),
             limit=rows,
@@ -624,7 +664,8 @@ def show_coverage_frontier(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
         item = registry.get(name)
-        entries = adapter.frontier_entries(bv, index, item.blocks)
+        _phase(task, f"computing the frontier of set {name}")
+        entries = adapter.frontier_entries(bv, index, item.blocks, _cancelled(task))
         markdown = frontier_to_markdown(
             entries,
             title=f"Coverage frontier: {item.name}",
@@ -646,7 +687,10 @@ def comment_coverage_frontier(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
         item = registry.get(name)
-        result = adapter.annotate_frontier(bv, adapter.frontier_entries(bv, index, item.blocks), item.name)
+        _phase(task, f"computing the frontier of set {name}")
+        entries = adapter.frontier_entries(bv, index, item.blocks, _cancelled(task))
+        _phase(task, f"commenting the frontier of set {name}")
+        result = adapter.annotate_frontier(bv, entries, item.name, _cancelled(task))
         parts = [f"Commented {result.written} frontier branches of set {name}."]
         if result.removed:
             parts.append(f"Removed {result.removed} frontier comments that were out of date.")
@@ -678,10 +722,10 @@ def create_functions_at_unanalysed_coverage(bv: Any) -> None:
         item = registry.get(name)
         if item.profile is None:
             raise adapter.AdapterError(
-                f"set {name} was stored by an earlier version of Coverage Explorer without its coverage ranges; "
-                "load the file again"
+                f"set {name} was stored without its coverage ranges (state format 1); load the file again"
             )
-        found = adapter.unanalysed_coverage(bv, index, item.profile)
+        _phase(task, f"looking at the coverage of set {name} outside analysed code")
+        found = adapter.unanalysed_coverage(bv, index, item.profile, _cancelled(task))
         if found.inside:
             adapter.show_report(
                 bv,
@@ -717,7 +761,8 @@ def create_functions_at_unanalysed_coverage(bv: Any) -> None:
         ) != bn.MessageBoxButtonResult.YesButton:
             return
         before = len(item.blocks)
-        created, skipped = adapter.create_functions(bv, starts, index)
+        _phase(task, "creating functions")
+        created, skipped = adapter.create_functions(bv, starts, index, _cancelled(task))
         task.progress = f"{TITLE}: waiting for the analysis of the new functions"
         adapter.wait_for_analysis(bv)
         with adapter.state_lock(bv):
@@ -753,7 +798,8 @@ def export_coverage_report(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
         item = registry.get(name)
-        rows = _report_rows(bv, index, item)
+        _phase(task, f"building the report of set {name}")
+        rows = _report_rows(bv, index, item, _cancelled(task))
         metadata = adapter.set_metadata(item, registry)
         totals = {"blocks": index.block_count, "blocks_covered": len(index.known(item.blocks))}
         if extension == "csv":
@@ -786,7 +832,8 @@ def export_coverage_frontier(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
         item = registry.get(name)
-        entries = adapter.frontier_entries(bv, index, item.blocks)
+        _phase(task, f"computing the frontier of set {name}")
+        entries = adapter.frontier_entries(bv, index, item.blocks, _cancelled(task))
         unresolved = index.unresolved_covered(item.blocks)
         if extension == "csv":
             text = frontier_to_csv(entries)
@@ -816,10 +863,12 @@ def export_coverage_set(bv: Any) -> None:
         return
 
     def work(task: Any) -> None:
+        _phase(task, "reading the analysis")
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
         item = registry.get(name)
-        result = adapter.export_set(bv, item, index, source_format)
+        _phase(task, f"exporting set {name}")
+        result = adapter.export_set(bv, item, index, source_format, _cancelled(task))
         adapter.write_file(path, result.data)
         _done(f"Saved {result.records} records of set {name} as {label} to {path}.{_skipped_note(result)}")
 
@@ -845,7 +894,7 @@ def remove_coverage_set(bv: Any) -> None:
         with adapter.state_lock(bv):
             registry = adapter.load_registry(bv)
             if registry.highlight is not None and registry.highlight.set_name == name:
-                cleared = adapter.clear_highlight(bv, registry)
+                cleared = adapter.clear_highlight(bv, registry, _cancelled(task))
             registry.remove(name)
             adapter.save_registry(bv, registry)
         _done(f"Removed coverage set {name}" + (f" and its highlight ({cleared} blocks)." if cleared else "."))

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import codecs
+import os
+import random
 import struct
+import threading
+import time
 import tracemalloc
 
 import pytest
@@ -19,6 +23,7 @@ from samples import (
     windows_sample,
 )
 
+from coverage_explorer.core import parsers
 from coverage_explorer.core.errors import LimitError, ParseError
 from coverage_explorer.core.models import (
     FORMAT_ADDRESS_LIST,
@@ -70,7 +75,7 @@ def test_dynamorio_version_3_offsets_are_segment_relative():
     data = parse_drcov(linux_segments_sample(version=3))
     assert data.version == 3 and data.flavor == "drcov-64"
     assert data.modules == [
-        Module(0, "target", 0x555555554000, 0x5000, "/home/user/target", 0x555555555040),
+        Module(0, "target", 0x555555554000, 0x5000, "/opt/demo/target", 0x555555555040),
         Module(3, "libc.so.6", 0x7FFFF7DC3000, 0x195000, "/usr/lib/x86_64-linux-gnu/libc.so.6", 0x7FFFF7DE9F50),
     ]
     # Segment 1 starts 0x2000 and segment 2 0x4000 above the module base.
@@ -96,13 +101,13 @@ def test_dynamorio_text_table():
 
 def test_lighthouse_frida_log():
     modules = [
-        {"id": 0, "base": 0x7FF6A1B20000, "end": 0x7FF6A1B4B000, "path": r"C:\tools\boombox.exe"},
+        {"id": 0, "base": 0x7FF6A1B20000, "end": 0x7FF6A1B4B000, "path": r"C:\work\player.exe"},
         {"id": 1, "base": 0x7FFB00000000, "end": 0x7FFB00010000, "path": r"C:\Windows\System32\KERNEL32.DLL"},
     ]
     data = parse_drcov(frida_drcov(modules, [(0, 0x1A30, 5), (1, 0x20, 9), (0, 0x1A40, 2)]))
     assert data.flavor == "frida" and data.module_table_version == 2
     assert [(m.id, m.name, m.base, m.size) for m in data.modules] == [
-        (0, "boombox.exe", 0x7FF6A1B20000, 0x2B000),
+        (0, "player.exe", 0x7FF6A1B20000, 0x2B000),
         (1, "KERNEL32.DLL", 0x7FFB00000000, 0x10000),
     ]
     assert data.blocks == [Block(0, 0x1A30, 5), Block(1, 0x20, 9), Block(0, 0x1A40, 2)]
@@ -502,28 +507,28 @@ def test_module_offset_known_answer():
     text = (
         "; Lighthouse module+offset coverage\n"
         "# exported by a tracer\n"
-        "boombox+3a06\n"
-        "boombox+3a09\n"
+        "player+1c20\n"
+        "player+1c24\n"
         "\n"
-        "  boombox + 0x3A0F  \n"
+        "  player + 0x1C2A  \n"
         "C:\\Windows\\System32\\ntdll.dll+0x1000\n"
         "lib+x.dll+10\n"
-        "boombox+3a06\n"
+        "player+1c20\n"
     )
     data = parse_module_offset_text(text)
     assert data.source_format == FORMAT_MODULE_OFFSET and data.warnings == []
     assert data.modules == [
-        Module(0, "boombox", 0, 0, "boombox"),
+        Module(0, "player", 0, 0, "player"),
         Module(1, "ntdll.dll", 0, 0, "C:\\Windows\\System32\\ntdll.dll"),
         Module(2, "lib+x.dll", 0, 0, "lib+x.dll"),
     ]
     assert data.blocks == [
-        Block(0, 0x3A06),
-        Block(0, 0x3A09),
-        Block(0, 0x3A0F),
+        Block(0, 0x1C20),
+        Block(0, 0x1C24),
+        Block(0, 0x1C2A),
         Block(1, 0x1000),
         Block(2, 0x10),
-        Block(0, 0x3A06),
+        Block(0, 0x1C20),
     ]
 
 
@@ -670,7 +675,7 @@ def test_address_list_round_trip():
     [
         (windows_sample(), FORMAT_DRCOV),
         (codecs.BOM_UTF8 + windows_sample(), FORMAT_DRCOV),
-        (b"# comment\n\nboombox+3a06\n", FORMAT_MODULE_OFFSET),
+        (b"# comment\n\nplayer+1c20\n", FORMAT_MODULE_OFFSET),
         (b"; c\n0x401000\n", FORMAT_ADDRESS_LIST),
         (b"401000, 401010 # x\n", FORMAT_ADDRESS_LIST),
         ("0x401000\n".encode("utf-16"), FORMAT_ADDRESS_LIST),
@@ -720,6 +725,78 @@ def test_decode_text():
     assert decode_text(codecs.BOM_UTF16_BE + "ab".encode("utf-16-be")) == "ab"
     assert decode_text(b"\xff\xfe\x41") == "\ufffd"
     assert decode_text(bytearray(b"a\xffb")) == "a\ufffdb"
+
+
+def _decode_at_once(raw: bytes) -> str:
+    """The whole file decoded in one call: what the windowed decoder must reproduce."""
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw[len(codecs.BOM_UTF8) :].decode("utf-8", "replace")
+    if raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE):
+        return raw.decode("utf-16", "replace")
+    return raw.decode("utf-8", "replace")
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 7])
+def test_windowed_decoding_equals_decoding_at_once(monkeypatch, window):
+    monkeypatch.setattr(parsers, "_DECODE_WINDOW", window)
+    rng = random.Random(window)
+    pieces = [
+        "a".encode(), "\u00e9".encode(), "\u20ac".encode(), "\U0001f600".encode(), b"\xff", b"\xc3", b"\xe2\x82", b"\xf0\x9f",
+        b"\xed\xa0\x80", b"\x00", b"\n", "\u00e9".encode("utf-16-le"), "\u00e9".encode("utf-16-be"), b"\xd8\x00",
+    ]
+    for _ in range(1500):
+        body = b"".join(rng.choice(pieces) for _ in range(rng.randint(0, 12)))
+        for prefix in (b"", codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            raw = prefix + body + bytes(rng.randrange(256) for _ in range(rng.randint(0, 3)))
+            assert decode_text(raw) == _decode_at_once(raw), raw
+            assert decode_text(bytearray(raw)) == decode_text(memoryview(raw)) == _decode_at_once(raw)
+    assert decode_text(memoryview(b"a\x00b\x00c\x00")[::2]) == "abc"  # a strided view is read as its bytes
+
+
+def _text_table(entries: int) -> bytes:
+    return drcov(_table(1), b"BB Table: %d bbs\nmodule id, start, size:\n" % entries) + b"".join(
+        b"module[  0]: 0x%x, 4\n" % (0x10 + 4 * number) for number in range(entries)
+    )
+
+
+@pytest.mark.parametrize("gap", [0, 1, 6, 7, 8, 13, 14, 15, 20, 21, 22])
+def test_trailing_data_is_found_at_any_window_boundary(monkeypatch, gap):
+    monkeypatch.setattr(parsers, "_SCAN_WINDOW", 7)
+    table = _text_table(2)
+    whitespace = (b" \t\r\n\x0b\x0c" * gap)[:gap]  # every byte that is not data, ``gap`` of them
+    found = parse_drcov(table + whitespace + b"x\n")  # the data starts exactly ``gap`` bytes after the table
+    assert found.blocks == [Block(0, 0x10, 4), Block(0, 0x14, 4)]
+    assert any("trailing data after the text basic block table" in warning for warning in found.warnings), gap
+    with pytest.raises(ParseError, match="trailing data"):
+        parse_drcov(table + b" " * gap + b"x", strict=True)
+    clean = parse_drcov(table + b" \n\t\r\n" * gap)
+    assert not any("trailing" in warning for warning in clean.warnings)
+
+
+@pytest.mark.skipif(not os.environ.get("COVERAGE_EXPLORER_PERF"), reason="set COVERAGE_EXPLORER_PERF=1 to run")
+def test_large_text_files_never_hold_the_gil_for_long():
+    def longest_pause(work) -> float:
+        ticks: list[float] = []
+        done = threading.Event()
+
+        def tick() -> None:
+            while not done.is_set():
+                ticks.append(time.perf_counter())
+                time.sleep(0.001)
+
+        ticker = threading.Thread(target=tick)
+        ticker.start()
+        try:
+            work()
+        finally:
+            done.set()
+            ticker.join()
+        return max((later - earlier for earlier, later in zip(ticks, ticks[1:])), default=0.0)
+
+    invalid = b"\xff" * (64 << 20)  # 64 MiB of invalid UTF-8: every byte becomes U+FFFD
+    assert longest_pause(lambda: decode_text(invalid)) < 0.25
+    spaces = _text_table(1) + b" " * (64 << 20)
+    assert longest_pause(lambda: parse_drcov(spaces)) < 0.25
 
 
 def test_parse_coverage_dispatches_on_the_detected_format():

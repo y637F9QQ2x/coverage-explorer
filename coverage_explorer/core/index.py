@@ -14,6 +14,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
 
+from .errors import check_cancelled
 from .frontier import find_frontier, reachable_uncovered, uncovered_successors
 from .mapping import BlockMap, coverage_stats
 from .models import MAX_U64, FrontierEntry, FunctionRow, RowDetail, is_uint
@@ -315,6 +316,7 @@ class ViewIndex:
         instructions: InstructionLister | None = None,
         detail: bool = False,
         block_hits: BlockHits | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> list[FunctionRow]:
         """Per-function coverage of the block set ``covered``, sorted by address.
 
@@ -323,9 +325,12 @@ class ViewIndex:
         functions, so the instruction columns of untouched functions stay
         empty; ``profile`` adds byte-exact coverage and hit counts, and
         ``block_hits`` the exact hit counts of some blocks (see :meth:`block_detail`).
+        ``cancelled`` is asked while the functions are counted (see
+        :func:`~.errors.check_cancelled`).
         """
         rows = []
-        for info in self.functions:
+        for count, info in enumerate(self.functions):
+            check_cancelled(cancelled, count, "counting the coverage of the functions")
             stats = coverage_stats(covered, info.blocks)
             if not (detail or profile is not None):
                 rows.append(FunctionRow(info.start, info.name, stats))
@@ -361,17 +366,22 @@ class ViewIndex:
 
     # -- frontier
 
-    def frontier(self, covered: AbstractSet[int], *, reach: bool = False) -> list[FrontierEntry]:
+    def frontier(
+        self, covered: AbstractSet[int], *, reach: bool = False, cancelled: Callable[[], bool] | None = None
+    ) -> list[FrontierEntry]:
         """Covered blocks with uncovered successors, sorted by block address.
 
         With ``reach`` every entry tells how many uncovered blocks lie behind
         each uncovered successor (see :func:`~.frontier.reachable_uncovered`);
         the estimate stops after :data:`FRONTIER_BUDGET` visited blocks.
+        ``cancelled`` is asked per frontier block and during the estimate (see
+        :func:`~.errors.check_cancelled`).
         """
         edges = self.edges()
         budget = [FRONTIER_BUDGET]
         entries = []
-        for block in sorted(find_frontier(covered, edges)):
+        for count, block in enumerate(sorted(find_frontier(covered, edges))):
+            check_cancelled(cancelled, count, "listing the coverage frontier")
             owners = self.owners(block)
             function = owners[0] if owners else block
             info = self._functions.get(function)
@@ -380,8 +390,10 @@ class ViewIndex:
             if not reach:
                 entries.append(FrontierEntry(block, function, name, successors))
                 continue
-            counts = [reachable_uncovered([successor], covered, edges, budget) for successor in successors]
-            behind = reachable_uncovered(successors, covered, edges, budget)
+            counts = [
+                reachable_uncovered([successor], covered, edges, budget, cancelled=cancelled) for successor in successors
+            ]
+            behind = reachable_uncovered(successors, covered, edges, budget, cancelled=cancelled)
             known = None not in counts and behind is not None
             reachable = tuple(count or 0 for count in counts) if known else ()
             entries.append(FrontierEntry(block, function, name, successors, reachable, behind if known else None))

@@ -87,6 +87,32 @@ def test_csv_quotes_and_formula_protection():
     assert raw[2] == "-[NSObject init]" and raw[0].startswith("=")
 
 
+LINE_BREAK_NAMES = ["a\rb", "c\nd", 'e"f', "\rg"]
+READ_BACK = ["a\rb", "c\nd", 'e"f', "'\rg"]  # a leading CR is also a formula prefix
+
+
+def test_csv_rows_with_carriage_returns_read_back_on_every_python_version():
+    # Python 3.10's minimal quoting leaves a bare CR unquoted when the line terminator is LF; such a row splits.
+    rows = [row(number + 1, name, 2, 1) for number, name in enumerate(LINE_BREAK_NAMES)]
+    parsed = list(csv.reader(io.StringIO(to_csv(rows), newline="")))
+    assert parsed[0] == list(CSV_COLUMNS) and len(parsed) == 1 + len(rows)
+    assert [line[1] for line in parsed[1:]] == READ_BACK
+    assert [line[0] for line in parsed[1:]] == ["0x1", "0x2", "0x3", "0x4"]
+    assert all(line[2:5] == ["1", "2", "50.00"] for line in parsed[1:])
+    assert to_csv([row(5, "plain", 1, 1)]).splitlines()[1] == "0x5,plain,1,1,100.00,,,,,,"  # others: minimal quoting
+
+
+def test_frontier_csv_rows_with_carriage_returns_read_back():
+    entries = [
+        FrontierEntry(0x1000 * (number + 1), 0x1000 * (number + 1), name, (0x1000 * (number + 1) + 4,))
+        for number, name in enumerate(LINE_BREAK_NAMES)
+    ]
+    parsed = list(csv.reader(io.StringIO(frontier_to_csv(entries), newline="")))
+    assert parsed[0] == list(FRONTIER_CSV_COLUMNS) and len(parsed) == 1 + len(entries)
+    assert [line[3] for line in parsed[1:]] == READ_BACK
+    assert [line[4] for line in parsed[1:]] == ["0x1004", "0x2004", "0x3004", "0x4004"]
+
+
 def test_json_structure_and_determinism():
     text = to_json(
         ROWS, title="Coverage report: A", metadata={"Set": "A", "Records": 12, "Ratio": 0.5, "Flag": True, "None": None}

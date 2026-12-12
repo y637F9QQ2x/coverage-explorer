@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
+import random
 import stat
+import time
+import weakref
 
 import binaryninja as bn
 import pytest
@@ -190,12 +194,18 @@ def test_instruction_lister(view, monkeypatch):
 # ------------------------------------------------------------------- files
 
 
-def test_written_files_keep_or_get_the_usual_permissions(tmp_path):
+def test_written_files_keep_or_get_the_usual_permissions(tmp_path, monkeypatch):
     target = tmp_path / "report.csv"
     mask = os.umask(0)
     os.umask(mask)
-    assert adapter._new_file_mode(str(target)) == 0o666 & ~mask
-    target.write_bytes(b"old")
+
+    def no_umask(*args):
+        raise AssertionError("the process-wide umask must not be changed, not even briefly")
+
+    monkeypatch.setattr(adapter.os, "umask", no_umask)
+    assert adapter._new_file_mode(str(target)) is None  # a new file: os.open applies the umask itself
+    adapter.write_file(str(target), b"first")
+    assert target.read_bytes() == b"first"
     os.chmod(target, 0o644)
     assert adapter._new_file_mode(str(target)) == stat.S_IMODE(os.stat(target).st_mode)
     adapter.write_file(str(target), b"new")
@@ -210,12 +220,61 @@ def test_written_files_keep_or_get_the_usual_permissions(tmp_path):
 def test_write_file_retries_taken_temporary_names(tmp_path, monkeypatch):
     values = iter([b"\x00" * 6, b"\x00" * 6, b"\x01" * 6])
     monkeypatch.setattr(adapter.os, "urandom", lambda count: next(values))
-    (tmp_path / f".coverage-explorer-{'00' * 6}.tmp").write_bytes(b"someone else's")
+    foreign = tmp_path / f".coverage-explorer-{'00' * 6}.tmp"
+    foreign.write_bytes(b"someone else's")
     adapter.write_file(str(tmp_path / "out.bin"), b"data")
     assert (tmp_path / "out.bin").read_bytes() == b"data"
     monkeypatch.setattr(adapter.os, "urandom", lambda count: b"\x00" * 6)
     with pytest.raises(adapter.AdapterError, match="no unused temporary file name"):
         adapter.write_file(str(tmp_path / "out2.bin"), b"data")
+    assert foreign.read_bytes() == b"someone else's"  # a temporary file of the same form that this call did not create
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [foreign.name, "out.bin"]
+
+
+def test_failed_writes_delete_only_the_temporary_file_they_created(tmp_path, monkeypatch):
+    target = tmp_path / "report.csv"
+    target.write_bytes(b"old")
+    foreign = tmp_path / f".coverage-explorer-{'ab' * 6}.tmp"
+    foreign.write_bytes(b"someone else's")
+    removed = []
+    real_remove = os.remove
+
+    def recording_remove(path):
+        removed.append(os.path.basename(path))
+        real_remove(path)
+
+    def failing_replace(source, destination):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(adapter.os, "remove", recording_remove)
+    monkeypatch.setattr(adapter.os, "replace", failing_replace)
+    with pytest.raises(adapter.AdapterError, match="Permission denied"):
+        adapter.write_file(str(target), b"new")
+    assert len(removed) == 1 and adapter._is_temporary_name(removed[0]) and removed[0] != foreign.name
+    assert target.read_bytes() == b"old" and foreign.read_bytes() == b"someone else's"
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == sorted([foreign.name, "report.csv"])
+
+
+def test_remove_own_temporary_deletes_nothing_but_a_temporary_its_caller_created(tmp_path):
+    user_file = tmp_path / "coverage.log"
+    user_file.write_bytes(b"keep")
+    foreign = tmp_path / f".coverage-explorer-{'cd' * 6}.tmp"
+    foreign.write_bytes(b"keep")
+    # Never a plain path, a user's file, a renamed temporary, a non-temporary name or a file twice.
+    assert adapter._remove_own_temporary(str(foreign)) is False
+    assert adapter._remove_own_temporary(adapter._OwnTemporary(str(user_file))) is False
+    renamed = adapter._OwnTemporary(str(foreign))
+    renamed.owned = False
+    assert adapter._remove_own_temporary(renamed) is False
+    assert user_file.read_bytes() == b"keep" and foreign.read_bytes() == b"keep"
+    temporary, descriptor = adapter._create_own_temporary(str(tmp_path), 0o600)
+    os.close(descriptor)
+    assert adapter._is_temporary_name(os.path.basename(temporary.path)) and temporary.owned
+    assert adapter._remove_own_temporary(temporary) is True and not os.path.exists(temporary.path)
+    assert adapter._remove_own_temporary(temporary) is False  # at most once
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == sorted([foreign.name, "coverage.log"])
+    for name in (".coverage-explorer-.tmp", ".coverage-explorer-ABCDEF012345.tmp", "x.coverage-explorer-00.tmp"):
+        assert not adapter._is_temporary_name(name)
 
 
 def test_list_directory(tmp_path):
@@ -324,6 +383,29 @@ def test_an_address_trace_recorded_under_aslr_is_moved_onto_the_view(view, tmp_p
     assert "| Address shift |" in adapter.describe_load(result)
 
 
+def test_an_address_list_is_sampled_once(view, tmp_path, monkeypatch):
+    from coverage_explorer.core import slide
+
+    calls = []
+    original = slide.sample_addresses
+
+    def counting(addresses, *args, **kwargs):
+        calls.append(len(addresses))
+        return original(addresses, *args, **kwargs)
+
+    monkeypatch.setattr(slide, "sample_addresses", counting)
+    monkeypatch.setattr(adapter, "sample_addresses", counting)
+    runtime = 0x7FF612340000
+    trace = [start - VIEW_BASE + runtime for start in ALL_BLOCKS]
+    result = adapter.load_coverage(view, _address_file(tmp_path, trace), CoverageRegistry(VIEW_BASE))
+    assert result.slide == VIEW_BASE - runtime  # both the ratio and the slide estimate ran ...
+    assert calls == [len(trace)]  # ... on one sample
+    calls.clear()
+    path = _address_file(tmp_path, trace, "b.log")
+    adapter.load_coverage(view, path, CoverageRegistry(VIEW_BASE), runtime_base=runtime)
+    assert calls == []  # a given base needs no sample
+
+
 def test_a_given_runtime_base_wins(view, tmp_path):
     runtime = 0x10000000
     trace = [0x401000 - VIEW_BASE + runtime]
@@ -416,6 +498,21 @@ def test_a_renamed_pe_is_matched_by_its_header(tmp_path):
         adapter.load_coverage(view, other, CoverageRegistry())
 
 
+@pytest.mark.parametrize("lfanew", [0x2000, 0xFF00])
+def test_a_pe_header_far_into_the_file_keeps_its_identity(tmp_path, lfanew):
+    # parse_pe_header accepts e_lfanew up to 0x10000, so the adapter must read that far.
+    header = pe_image(size_of_image=VIEW_SIZE, timestamp=0xABCD, checksum=0x77, lfanew=lfanew)
+    view = bn.FakeBinaryView(
+        header + bytes(VIEW_SIZE), start=VIEW_BASE, filename=str(tmp_path / "target.exe"), view_type="PE"
+    )
+    view.add_function(0x401000, "f", [(0x401000, 0x401010, [])])
+    module = adapter.binary_module(view)
+    assert (module.timestamp, module.checksum, module.size) == (0xABCD, 0x77, VIEW_SIZE)
+    path = write(tmp_path, "r.drcov", _pe_drcov("renamed.exe", 0xABCD, 0x77, [(0x1000, 0x10)]))
+    result = adapter.load_coverage(view, path, CoverageRegistry())
+    assert result.match.reasons == {0: "pe-header"} and result.coverage_set.blocks == frozenset({0x401000})
+
+
 # ---------------------------------------------------------- directories
 
 
@@ -495,6 +592,70 @@ def test_a_cancelled_module_choice_stops_a_directory_never(view, tmp_path):
     (directory / "a.drcov").write_bytes(view_drcov([(0x1000, 4)]))
     result = adapter.load_directory(view, str(directory), CoverageRegistry(), combine=True)
     assert result.loaded == 1 and "matches target.exe" in result.files[1].error
+
+
+class _TrackedProfile(CoverageProfile):
+    """A profile that can be referenced weakly, to tell when a directory load lets go of it."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _tracked_corpus(tmp_path, count: int = 5) -> str:
+    directory = tmp_path / "tracked"
+    directory.mkdir()
+    for number in range(count):
+        (directory / f"run{number}.drcov").write_bytes(view_drcov([(0x1000, 0x10), (0x2000 + 8 * (number % 2), 8)]))
+    return str(directory)
+
+
+@pytest.mark.parametrize("combine", [True, False])
+def test_a_directory_load_lets_go_of_every_parsed_file(view, tmp_path, monkeypatch, combine):
+    parsed: list[weakref.ref] = []
+    profiles: list[weakref.ref] = []
+    read, map_file = adapter._read, adapter._map
+
+    def tracking_read(*args, **kwargs):
+        coverage = read(*args, **kwargs)
+        parsed.append(weakref.ref(coverage))
+        return coverage
+
+    def tracking_map(coverage, *args, **kwargs):
+        gc.collect()
+        # Every earlier file's parsed coverage (all its modules' records) is gone by the time the next is mapped.
+        assert all(reference() is None for reference in parsed[:-1])
+        if combine:  # a combined load keeps only the running union, not each file's coverage
+            assert all(reference() is None for reference in profiles)
+        mapped = map_file(coverage, *args, **kwargs)
+        tracked = _TrackedProfile(mapped.profile.ranges(), mapped.profile.points())
+        profiles.append(weakref.ref(tracked))
+        mapped.profile = tracked
+        return mapped
+
+    monkeypatch.setattr(adapter, "_read", tracking_read)
+    monkeypatch.setattr(adapter, "_map", tracking_map)
+    result = adapter.load_directory(view, _tracked_corpus(tmp_path), CoverageRegistry(VIEW_BASE), combine=combine)
+    assert len(parsed) == len(profiles) == 5 and result.loaded == 5
+    gc.collect()
+    assert all(reference() is None for reference in parsed)
+    if combine:
+        (item,) = result.sets
+        assert item.files == 5 and item.records == 10
+        assert item.profile.hits(0x401000, 0x401010) == 5 and item.profile.hits(0x402000, 0x402008) == 3
+        assert item.blocks == frozenset({0x401000, 0x402000, 0x402008}) and item.block_hits == {}
+    else:
+        assert [item.profile.hits(0x401000, 0x401010) for item in result.sets] == [1] * 5
+        assert all(reference() is not None for reference in profiles)  # they became the sets
+
+
+def test_a_combined_directory_set_is_the_union_of_its_files(view, tmp_path):
+    corpus = _tracked_corpus(tmp_path)
+    combined = adapter.load_directory(view, corpus, CoverageRegistry(VIEW_BASE), combine=True)
+    separate = adapter.load_directory(view, corpus, CoverageRegistry(VIEW_BASE), combine=False)
+    (item,) = combined.sets
+    assert item.profile == CoverageProfile.union(single.profile for single in separate.sets)
+    assert item.blocks == frozenset().union(*(single.blocks for single in separate.sets))
+    assert item.source_format == "drcov" and item.module == "target.exe"
+    assert [outcome.set_name for outcome in combined.files] == ["A"] * 5
 
 
 # -------------------------------------------------------------- highlights
@@ -712,6 +873,63 @@ def test_block_containing():
     assert adapter._block_containing(index, 0x1010) is None
     assert adapter._block_containing(index, 0x180000) is None  # far past the nearest block
     assert adapter._block_containing(index, 0x10) is None
+
+
+def _containing_by_brute_force(index, address):
+    """The highest block start whose ``[start, max(end, start + 1))`` holds ``address``."""
+    holding = [
+        start
+        for start in index.block_starts()
+        if start <= address < max(index.block_end(start), start + 1)
+    ]
+    if not holding:
+        return None
+    start = max(holding)
+    return start, max(index.block_end(start), start + 1)
+
+
+def test_block_containing_matches_brute_force():
+    rng = random.Random(7)
+    for _ in range(60):
+        index = adapter.ViewIndex()
+        blocks = []
+        for _ in range(rng.randint(1, 25)):
+            start = rng.randrange(0, 0x3000)
+            length = rng.choice([0, 0, 1, 4, 16, 0x40, 0x800, 0x1001, 0x2400, 0x150000])  # empty and long blocks too
+            blocks.append((start, start + length))
+        index.add_function(0, "f", blocks)
+        addresses = [rng.randrange(0, 0x160000) for _ in range(150)] + [start for start, _ in blocks]
+        addresses += [end for _, end in blocks] + [end - 1 for start, end in blocks if end > start]
+        for address in addresses:
+            assert adapter._block_containing(index, address) == _containing_by_brute_force(index, address), address
+    # A block longer than 1 MiB is found as well (the earlier backward walk gave up after 1 MiB).
+    huge = adapter.ViewIndex()
+    huge.add_function(0x1000, "f", [(0x1000, 0x1000 + (3 << 20)), (0x1000 + (2 << 20), 0x1000 + (2 << 20) + 0x10)])
+    assert adapter._block_containing(huge, 0x1000 + (1 << 21) - 1) == (0x1000, 0x1000 + (3 << 20))
+    assert adapter._block_containing(huge, 0x1000 + (2 << 20) + 4) == (0x1000 + (2 << 20), 0x1000 + (2 << 20) + 0x10)
+
+
+def test_drcov_export_of_many_points_is_not_quadratic():
+    view = bn.FakeBinaryView(bytes(16), start=0x10000, length=32 * 100_000, filename="big.exe")
+    index = adapter.ViewIndex()
+    # 100,000 blocks of 16 bytes with 16-byte gaps between them.
+    blocks = [(0x10000 + 32 * number, 0x10000 + 32 * number + 16) for number in range(100_000)]
+    index.add_function(0x10000, "big", blocks)
+    rng = random.Random(11)
+    points = sorted(rng.sample(range(0x10000, 0x10000 + 32 * 100_000), 20_000))
+    item = CoverageSet("A", frozenset(), profile=CoverageProfile.from_records([(point, point) for point in points]))
+    started = time.perf_counter()
+    result = adapter.export_set(view, item, index, FORMAT_DRCOV)
+    assert time.perf_counter() - started < 30  # an algorithmic bound: re-sorting per point took minutes
+    expected = set()
+    for point in points:
+        start = 0x10000 + (point - 0x10000) // 32 * 32
+        expected.add((start, start + 16) if point < start + 16 else (point, point + 1))
+    parsed = parse_drcov(result.data, strict=True)
+    assert [(block.offset, block.size) for block in parsed.blocks] == [
+        (start - 0x10000, end - start) for start, end in sorted(expected)
+    ]
+    assert result.records == len(expected) and result.skipped == {}
 
 
 # ------------------------------------------------------------------ queries

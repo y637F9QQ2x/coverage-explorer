@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import json
 import os
 import threading
 
@@ -154,6 +156,19 @@ def test_state_lock_is_per_session(view):
             pass
 
 
+def test_state_locks_are_forgotten_once_nobody_holds_them(view):
+    key = view.file.session_id
+    lock = adapter.state_lock(view)
+    gc.collect()
+    assert adapter.state_lock(view) is lock and key in adapter._LOCKS  # stable while it is referenced
+    with adapter.state_lock(view):
+        del lock
+        gc.collect()
+        assert key in adapter._LOCKS  # a ``with`` block keeps its lock alive
+    gc.collect()
+    assert key not in adapter._LOCKS
+
+
 def test_registry_round_trip_through_metadata(view):
     assert len(adapter.load_registry(view)) == 0 and adapter.set_count(view) == 0
     registry = CoverageRegistry()
@@ -164,9 +179,7 @@ def test_registry_round_trip_through_metadata(view):
     assert view.metadata[adapter.COUNT_KEY] == 1 and isinstance(view.metadata[adapter.STATE_KEY], str)
 
 
-@pytest.mark.parametrize(
-    "stored", ["{not json", 12345, ["list"], '{"format": "coverage-explorer-state", "version": 9, "sets": []}']
-)
+@pytest.mark.parametrize("stored", ["{not json", 12345, ["list"]])
 def test_corrupt_state_is_quarantined(view, stored):
     view.store_metadata(adapter.STATE_KEY, stored)
     view.store_metadata(adapter.COUNT_KEY, 3)
@@ -176,6 +189,178 @@ def test_corrupt_state_is_quarantined(view, stored):
     assert kept == (stored if isinstance(stored, str) else repr(stored))
     assert adapter.STATE_KEY not in view.metadata and adapter.set_count(view) == 0
     assert any("could not be read" in message for message in bn.find_logs("error"))
+
+
+def test_newer_state_is_refused_and_kept(view):
+    newer = '{"format": "coverage-explorer-state", "version": 9, "sets": []}'
+    view.store_metadata(adapter.STATE_KEY, newer)
+    view.store_metadata(adapter.COUNT_KEY, 3)
+    view.store_metadata(adapter.SUMMARY_KEY, '[{"name": "A", "kind": "file", "blocks": 1, "source": "a"}]')
+    view.store_metadata(adapter.HIGHLIGHT_KEY, "A")
+    before = view.metadata
+    with pytest.raises(adapter.AdapterError, match="stored by a newer version of Coverage Explorer"):
+        adapter.load_registry(view)
+    # Nothing is quarantined, reset or written: an older build must not destroy the newer build's sets.
+    assert view.metadata == before
+    assert view.query_metadata(adapter.STATE_KEY) == newer
+    assert adapter.CORRUPT_KEY not in view.metadata
+    with pytest.raises(adapter.AdapterError):
+        adapter.open_state(view)  # the commands stop before they could save anything
+    assert view.metadata == before and not bn.find_logs("error")
+
+
+def test_large_corrupt_state_is_kept_in_full(view):
+    broken = "{broken" + "x" * (2 << 20)
+    view.store_metadata(adapter.STATE_KEY, broken)
+    assert len(adapter.load_registry(view)) == 0
+    assert view.query_metadata(adapter.CORRUPT_KEY) == broken
+    assert any("a copy was kept" in message for message in bn.find_logs("error"))
+
+
+def test_a_huge_non_string_state_is_kept_truncated(view, monkeypatch):
+    monkeypatch.setattr(adapter, "_CORRUPT_COPY_LIMIT", 10)
+    view.store_metadata(adapter.STATE_KEY, list(range(100)))
+    assert len(adapter.load_registry(view)) == 0
+    assert view.query_metadata(adapter.CORRUPT_KEY) == repr(list(range(100)))[:10]
+    assert any("a truncated copy was kept" in message for message in bn.find_logs("error"))
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TypeError("unknown metadata type"),
+        RecursionError("nested too deeply"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ValueError("undecodable"),
+    ],
+)
+def test_unreadable_state_metadata_starts_with_no_sets(view, monkeypatch, failure):
+    original = view.query_metadata
+
+    def query(key):
+        if key == adapter.STATE_KEY:
+            raise failure
+        return original(key)
+
+    monkeypatch.setattr(view, "query_metadata", query)
+    registry = adapter.load_registry(view)
+    assert len(registry) == 0 and registry.image_base == VIEW_BASE
+    assert any("cannot be read from the database" in message for message in bn.find_logs("error"))
+    assert adapter.CORRUPT_KEY not in view.metadata  # nothing that could be copied
+    registry, index = adapter.open_state(view)  # the commands keep working
+    assert len(registry) == 0 and index.block_count == len(ALL_BLOCKS)
+
+
+# ---------------------------------------------------------- decoded state cache
+
+
+@pytest.fixture
+def parses(monkeypatch):
+    """Counts the decodes of the stored state (``CoverageRegistry.from_json`` calls)."""
+    calls: list[str] = []
+    original = CoverageRegistry.from_json
+
+    def counting(cls, text, image_base=None):
+        calls.append(text)
+        return original(text, image_base=image_base)
+
+    monkeypatch.setattr(CoverageRegistry, "from_json", classmethod(counting))
+    return calls
+
+
+def _stored_registry(view) -> CoverageRegistry:
+    registry = CoverageRegistry(VIEW_BASE)
+    registry.add(CoverageSet("A", frozenset({0x401000})))
+    registry.add(CoverageSet("B", frozenset({0x402000}), KIND_EXPRESSION, "A"))
+    return registry
+
+
+def test_unchanged_state_is_decoded_once(view, parses):
+    view.store_metadata(adapter.STATE_KEY, _stored_registry(view).to_json())
+    first = adapter.load_registry(view)
+    second = adapter.load_registry(view)
+    assert len(parses) == 1
+    assert first is not second and first.to_json() == second.to_json()
+    assert second.mapping() == {"A": frozenset({0x401000}), "B": frozenset({0x402000})}
+
+
+def test_a_saved_state_is_not_decoded_again(view, parses):
+    registry = _stored_registry(view)
+    adapter.save_registry(view, registry)
+    loaded = adapter.load_registry(view)
+    assert parses == [] and loaded.to_json() == view.query_metadata(adapter.STATE_KEY)
+    assert loaded is not registry
+
+
+def test_a_changed_state_or_base_is_decoded_again(view, parses):
+    adapter.save_registry(view, _stored_registry(view))
+    other = CoverageRegistry(VIEW_BASE)
+    other.add(CoverageSet("Z", frozenset({0x403000})))
+    view.store_metadata(adapter.STATE_KEY, other.to_json())  # written by something else
+    assert adapter.load_registry(view).names() == ["Z"] and len(parses) == 1
+    view._image_base = VIEW_BASE + 0x10000  # File > Rebase
+    moved = adapter.load_registry(view)
+    assert len(parses) == 2 and moved.get("Z").blocks == frozenset({0x413000})
+    view._image_base = None
+    assert adapter.load_registry(view).get("Z").blocks == frozenset({0x403000}) and len(parses) == 3
+
+
+def test_changing_a_loaded_registry_does_not_change_the_next_load(view, parses):
+    adapter.save_registry(view, _stored_registry(view))
+    expected = adapter.load_registry(view).to_json()
+    changed = adapter.load_registry(view)
+    changed.add(CoverageSet("C", frozenset({0x403000})))
+    changed.rename("A", "renamed")
+    changed.remove("B")
+    changed.highlight = HighlightState("renamed", "Red", frozenset({0x401000}))
+    changed.image_base = 0
+    again = adapter.load_registry(view)
+    assert again.to_json() == expected and again.names() == ["A", "B"] and again.highlight is None
+    assert parses == []
+
+
+def test_releasing_the_session_drops_the_decoded_state(view, parses):
+    adapter.save_registry(view, _stored_registry(view))
+    session = view.file.session_id
+    assert session in adapter._REGISTRY_CACHE
+    adapter.release_session(session)
+    assert session not in adapter._REGISTRY_CACHE
+    assert adapter.load_registry(view).names() == ["A", "B"] and len(parses) == 1
+
+
+def test_a_refused_or_corrupt_state_is_never_cached(view, parses):
+    view.store_metadata(adapter.STATE_KEY, "{broken")
+    adapter.load_registry(view)
+    assert view.file.session_id not in adapter._REGISTRY_CACHE
+    view.store_metadata(adapter.STATE_KEY, '{"format": "coverage-explorer-state", "version": 3, "sets": []}')
+    with pytest.raises(adapter.AdapterError):
+        adapter.load_registry(view)
+    with pytest.raises(adapter.AdapterError):
+        adapter.load_registry(view)  # refused again: decoded again, never served from a cache
+    assert view.file.session_id not in adapter._REGISTRY_CACHE and len(parses) == 3
+
+
+# ------------------------------------------------------------- set summaries
+
+
+def test_an_oversized_summary_is_ignored_without_reading_the_state(view, monkeypatch):
+    assert adapter._MAX_SUMMARY_SIZE == MAX_SETS * 64 * 1024
+    adapter.save_registry(view, _stored_registry(view))
+
+    def refuse(bv):
+        raise AssertionError("the full state must not be read on the UI thread")
+
+    monkeypatch.setattr(adapter, "load_registry", refuse)
+    view.store_metadata(adapter.SUMMARY_KEY, " " * (adapter._MAX_SUMMARY_SIZE + 1))
+    assert adapter.set_summaries(view) == []
+    assert any("was ignored" in message for message in bn.find_logs("warn"))
+    item = {"name": "A", "kind": "file", "blocks": 1, "source": "a", "operands": []}
+    view.store_metadata(adapter.SUMMARY_KEY, json.dumps([item] * (MAX_SETS + 1)))
+    assert adapter.set_summaries(view) == []
+    assert len(bn.find_logs("warn")) == 2
+    view.store_metadata(adapter.SUMMARY_KEY, json.dumps([item] * MAX_SETS))
+    assert adapter.set_summaries(view) == [item] * MAX_SETS  # a valid summary is returned as it is
+    assert len(bn.find_logs("warn")) == 2
 
 
 def test_quarantine_survives_a_failing_view(view, monkeypatch):
