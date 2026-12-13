@@ -34,7 +34,7 @@ the command palette.
 
 The format is detected from the file contents.
 
-- **drcov** — the log written by DynamoRIO's `drcov` client and by other tools that write the same format
+- **drcov**: the log written by DynamoRIO's `drcov` client and by other tools that write the same format
   (Lighthouse's Frida script, QEMU's drcov plugin). Header versions 2 and 3, module table versions 1 to 5, binary and text basic
   block tables. Binary entries use DynamoRIO's 8-byte `bb_entry_t` layout (`uint32` offset, `uint16` size,
   `uint16` module id). A 12-byte variant (`uint32` module id, `uint32` offset, `uint16` size, `uint16` zero
@@ -45,11 +45,11 @@ The format is detected from the file contents.
   - Blocks of unknown modules (id 65535) are skipped with a warning. A truncated basic block table is read
     as far as it goes, with a warning. QEMU's plugin declares more blocks than it writes, so its logs load
     with this warning too.
-- **module+offset** — Lighthouse's text format, one `module+hex_offset` record per line (`target.exe+1c20`).
+- **module+offset**: Lighthouse's text format, one `module+hex_offset` record per line (`target.exe+1c20`).
   Lines starting with `#` or `;` are comments. The module may be a name or a path.
-- **address list** — absolute hexadecimal addresses (`0x401000`, `401000`, WinDbg's `00007ff6`12345678` or
+- **address list**: absolute hexadecimal addresses (`0x401000`, `401000`, WinDbg's `00007ff6`12345678` or
   objdump's `401000:`) separated by whitespace or commas. `#` and `;` start a comment. Every number is an
-  address — `401000 401009` and `401000,401009` are two addresses — except in a file in which *every* line that
+  address (`401000 401009` and `401000,401009` are two addresses) except in a file in which *every* line that
   holds an address is an `address, size` pair: two numbers separated by a comma, the size at most 65535 (0xFFFF)
   and written with fewer digits than the address (`0x401000,16`, `401000, 0x10`; the size is decimal unless
   written with `0x`). Such a file is read as sized records and the summary says how many lines were read so; a
@@ -103,7 +103,7 @@ All commands are under **Plugins > Coverage Explorer**. Every command that chang
 | Show Coverage Frontier... | Covered blocks with uncovered successors, most uncovered code behind them first, and covered blocks that end in a branch Binary Ninja could not resolve. |
 | Comment Coverage Frontier... | Comment the branch (the last instruction) of each frontier block with `[coverage frontier: A] ...`. Outdated frontier comments are removed; other comments are never overwritten. |
 | Remove Frontier Comments | Delete every comment that Comment Coverage Frontier wrote. |
-| Create Functions at Unanalysed Coverage... | Create a function at the start of each covered range that lies in executable code Binary Ninja has not analysed (undiscovered functions), then map the sets again. Ranges in a gap between the blocks of one existing function — typically cases of a jump table whose indirect branch Binary Ninja did not resolve — get no function (it would split the existing one); a report lists them with their function so that the branch can be fixed instead. |
+| Create Functions at Unanalysed Coverage... | Create a function at the start of each covered range that lies in executable code Binary Ninja has not analysed (undiscovered functions), then map the sets again. Ranges in a gap between the blocks of one existing function (typically cases of a jump table whose indirect branch Binary Ninja did not resolve) get no function (it would split the existing one); a report lists them with their function so that the branch can be fixed instead. |
 | Export Coverage Report... | Save the per-function report as CSV, JSON or Markdown. |
 | Export Coverage Frontier... | Save the frontier as CSV, JSON or Markdown. |
 | Export Coverage Set... | Save a set as a drcov, module+offset or address-list file. File sets keep the recorded byte ranges, so loading the export gives the same set; records that cannot be written are counted with the reason. |
@@ -137,9 +137,9 @@ parentheses.
 
 Useful expressions:
 
-- `B - A` — code that only input B reached;
-- `ALL - (A | B)` or `~(A | B)` — code no input reached;
-- `TOUCHED(A) - A` — the blocks that were missed inside the functions A entered.
+- `B - A`: code that only input B reached;
+- `ALL - (A | B)` or `~(A | B)`: code no input reached;
+- `TOUCHED(A) - A`: the blocks that were missed inside the functions A entered.
 
 ## Settings
 
@@ -168,12 +168,12 @@ The settings are in the **Coverage Explorer** group of Binary Ninja's settings.
 
 ## Troubleshooting
 
-- **"none of the ... coverage records falls inside an analysed basic block"** — the coverage belongs to another
+- **"none of the ... coverage records falls inside an analysed basic block"**: the coverage belongs to another
   module or build, or (address lists) was recorded at another base address and no fitting shift was found. Check
   the module table of the file and enter the runtime base address when asked.
-- **The module was not matched** — the summary or the module dialog says why (another PE timestamp, or a size that
+- **The module was not matched**: the summary or the module dialog says why (another PE timestamp, or a size that
   differs by more than 64 KiB). Pick the module by hand if you are sure it is the same build.
-- **Coverage outside analysed code** — the summary lists executed ranges that are not in any basic block. That is
+- **Coverage outside analysed code**: the summary lists executed ranges that are not in any basic block. That is
   often code Binary Ninja has not found; **Create Functions at Unanalysed Coverage...** adds functions there.
   Ranges between the blocks of one function are usually cases of an unresolved jump table: make Binary Ninja
   follow that branch (give the jump table a correct type, or add the targets with
@@ -261,6 +261,10 @@ Coverage Explorer is a small, independent helper and covers just part of what th
 interactive coverage table or live composing shell like Lighthouse, and no scripting interface for coverage
 databases like bncov. It is meant as a modest complement to them for work inside Binary Ninja, not as a
 replacement.
+
+For work inside Binary Ninja it adds a coverage frontier ranked by how much uncovered code lies behind each branch,
+optional frontier comments written into the disassembly, creation of functions where coverage falls in code that
+was not analysed, and coverage sets saved in the BNDB and remapped after reanalysis and after a rebase.
 
 No code from these projects is used; this implementation follows the public format documentation (Lighthouse's
 description of the module+offset and address-trace formats) and the drcov log layout as DynamoRIO's open-source
