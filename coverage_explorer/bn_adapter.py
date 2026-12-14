@@ -18,7 +18,7 @@ import os
 import stat
 import threading
 import weakref
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional, Sequence
@@ -82,6 +82,7 @@ __all__ = [
     "HIGHLIGHT_COLORS",
     "HIGHLIGHT_KEY",
     "STATE_KEY",
+    "MAX_LISTED_REASONS",
     "SUMMARY_KEY",
     "AdapterError",
     "AddressCoverage",
@@ -122,6 +123,8 @@ __all__ = [
     "image_base",
     "instruction_lister",
     "is_executable",
+    "display_path",
+    "limit_reasons",
     "list_directory",
     "load_coverage",
     "local_index",
@@ -138,6 +141,7 @@ __all__ = [
     "set_metadata",
     "set_summaries",
     "sets_markdown",
+    "stored_summaries",
     "show_report",
     "state_lock",
     "undo_group",
@@ -764,8 +768,14 @@ def read_file(path: str, max_size: int) -> bytes:
                     chunks.append(chunk)
                     total += len(chunk)
                 data = b"".join(chunks)
+    except LimitError:
+        raise
     except OSError as exc:
-        raise AdapterError(f"cannot read {path}: {exc.strerror or exc}") from None
+        raise AdapterError(f"cannot read {display_path(path)}: {exc.strerror or exc}") from None
+    except ValueError as exc:
+        # A path the operating system cannot take: a lone surrogate that POSIX
+        # cannot encode (UnicodeEncodeError) or an embedded NUL character.
+        raise AdapterError(f"cannot read {display_path(path)}: {display_path(str(exc))}") from None
     if len(data) > max_size:
         raise LimitError(f"{name} is larger than the limit of {max_size} bytes")
     return data
@@ -883,6 +893,21 @@ def write_file(path: str, data: bytes) -> None:
     except OSError as exc:
         _remove_own_temporary(temporary)
         raise AdapterError(f"cannot write {path}: {exc.strerror or exc}") from None
+
+
+def display_path(text: str) -> str:
+    """``text`` (a path or a message naming one) with every lone surrogate replaced by U+FFFD.
+
+    File names from :func:`os.listdir` can hold lone surrogates (bytes that are
+    not UTF-8 on POSIX, unpaired UTF-16 on Windows) and Binary Ninja encodes
+    every string strictly as UTF-8, so such text must never reach it as is.
+    The replacement is not a path separator, so the file name part stays intact.
+    """
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return "".join("\ufffd" if "\ud800" <= character <= "\udfff" else character for character in text)
+    return text
 
 
 def list_directory(directory: str) -> list[str]:
@@ -1025,25 +1050,51 @@ def set_count(bv: Any) -> int:
 def set_summaries(bv: Any) -> list[dict[str, Any]]:
     """Name, kind, block count and source of every set, without reading the stored blocks.
 
-    Databases written before the summary existed fall back to the full state.
-    A summary no valid database holds (larger than :data:`_MAX_SUMMARY_SIZE`
-    or with more than :data:`MAX_SETS` sets) is ignored with a warning: this
-    runs on the UI thread, so nothing large is parsed here.
+    Databases written before the summary existed fall back to the full state
+    when it is small.  A summary no valid database holds (larger than
+    :data:`_MAX_SUMMARY_SIZE` or with more than :data:`MAX_SETS` sets), and a
+    missing one next to a large state, are ignored with a warning: this runs on
+    the UI thread, so nothing large is parsed here.
     """
+    items, oversized = _read_summaries(bv)
+    if items is not None:
+        return items
+    if oversized or not set_count(bv):
+        return []
+    try:
+        state = bv.query_metadata(STATE_KEY)
+    except Exception:
+        state = None
+    if isinstance(state, str) and len(state) > _MAX_SUMMARY_SIZE:
+        log_warn(
+            "the stored list of coverage sets is missing or invalid; run 'List Coverage Sets' to rebuild it "
+            "(the stored sets are too large to read here)"
+        )
+        return []
+    return load_registry(bv).summaries()
+
+
+def stored_summaries(bv: Any) -> list[dict[str, Any]] | None:
+    """The valid stored summary of the sets (see :func:`set_summaries`), or ``None`` when it is missing or invalid."""
+    return _read_summaries(bv)[0]
+
+
+def _read_summaries(bv: Any) -> tuple[list[dict[str, Any]] | None, bool]:
+    """``(valid stored summary or None, whether it was ignored for its size)``."""
     try:
         stored = bv.query_metadata(SUMMARY_KEY)
     except Exception:
         stored = None
     if isinstance(stored, str) and len(stored) > _MAX_SUMMARY_SIZE:
         log_warn(f"the stored list of coverage sets is {len(stored)} characters long and was ignored")
-        return []
+        return None, True
     try:
         items = json.loads(stored) if isinstance(stored, str) else None
     except Exception:
         items = None
     if isinstance(items, list) and len(items) > MAX_SETS:
         log_warn(f"the stored list of coverage sets names {len(items)} sets (at most {MAX_SETS}) and was ignored")
-        return []
+        return None, True
     if isinstance(items, list) and all(
         isinstance(item, dict)
         and isinstance(item.get("name"), str)
@@ -1052,10 +1103,8 @@ def set_summaries(bv: Any) -> list[dict[str, Any]]:
         and isinstance(item.get("source"), str)
         for item in items
     ):
-        return items
-    if not set_count(bv):
-        return []
-    return load_registry(bv).summaries()
+        return items, False
+    return None, False
 
 
 def highlighted_set(bv: Any) -> str:
@@ -1089,7 +1138,7 @@ def open_state(bv: Any, cancelled: Callable[[], bool] | None = None) -> tuple[Co
     """
     registry = load_registry(bv)
     index = current_index(bv, cancelled)
-    if registry.refresh(index):
+    if registry.refresh(index, cancelled):
         save_registry(bv, registry)
     return registry, index
 
@@ -1112,7 +1161,7 @@ def query_state(
     if index is None:
         registry, _ = open_state(bv, cancelled)
         return registry, registry.mapping()
-    return registry, registry.evaluate(index)
+    return registry, registry.evaluate(index, cancelled)
 
 
 # --------------------------------------------------------------- loading
@@ -1195,7 +1244,7 @@ def _module_intervals(
         if chosen is None:
             if choose_module is not None and candidates:
                 raise OperationCancelled("no coverage module was chosen")
-            detail = f" ({'; '.join(match.rejected.values())})" if match.rejected else ""
+            detail = f" ({'; '.join(limit_reasons(match.rejected.values()))})" if match.rejected else ""
             raise AdapterError(
                 f"none of the {len(coverage.modules)} modules in the coverage file matches "
                 f"{target.name or 'the view'} by PE header, name or size{detail}"
@@ -1252,7 +1301,7 @@ def _map(
             slide = delta
     else:
         intervals, match, modules = _module_intervals(coverage, target, choose_module=choose_module)
-        warnings += list(match.warnings)
+        warnings += limit_reasons(match.warnings, more="{} more warnings about the coverage modules")
     profile = CoverageProfile.from_records(intervals)
     covered = index.covered_by_profile(profile)
     if not covered:
@@ -1292,9 +1341,56 @@ def _section_name(bv: Any, address: int) -> str:
     return ", ".join(str(getattr(section, "name", "")) for section in sections or [])
 
 
-def outside_ranges(bv: Any, index: ViewIndex, profile: CoverageProfile) -> list[tuple[int, int, str]]:
+MAX_LISTED_REASONS = 5  # module reasons and warnings listed in a message; one per coverage module otherwise
+
+
+def limit_reasons(reasons: Iterable[str], limit: int = MAX_LISTED_REASONS, *, more: str = "{} more") -> list[str]:
+    """The first ``limit`` of ``reasons``, then ``more`` (with the count of the others) when there are more."""
+    items = list(reasons)
+    if len(items) <= limit:
+        return items
+    return items[:limit] + [more.format(len(items) - limit)]
+
+
+_MAX_SECTION_TABLE = 4096  # more sections than this: ask Binary Ninja per address instead
+
+
+def _section_names(bv: Any) -> Callable[[int], str]:
+    """``address -> _section_name(bv, address)``, answered from one read of ``bv.sections``.
+
+    The sections are cut into the address intervals on which the set of
+    containing sections is constant, so a lookup is one bisection instead of
+    one call into Binary Ninja.  When the sections cannot be read (or there
+    are very many) every address is asked for with :func:`_section_name`.
+    """
+    try:
+        sections = list(bv.sections.values())
+        table = [(int(section.start), int(section.end), str(getattr(section, "name", ""))) for section in sections]
+    except Exception:
+        table = None
+    if table is None or len(table) > _MAX_SECTION_TABLE:
+        return lambda address: _section_name(bv, address)
+    bounds = sorted({point for start, end, _ in table if start < end for point in (start, end)})
+    # labels[i] names the sections of [bounds[i], bounds[i + 1]); the last bound starts the uncovered tail.
+    labels = [", ".join(name for start, end, name in table if start <= low < end) for low in bounds]
+
+    def lookup(address: int) -> str:
+        position = bisect_right(bounds, address) - 1
+        return labels[position] if position >= 0 else ""
+
+    return lookup
+
+
+def outside_ranges(
+    bv: Any, index: ViewIndex, profile: CoverageProfile, cancelled: Callable[[], bool] | None = None
+) -> list[tuple[int, int, str]]:
     """``(start, end, section)`` of the covered addresses of ``profile`` that lie in no analysed basic block."""
-    return [(start, end, _section_name(bv, start)) for start, end in index.outside(profile)]
+    name_of = _section_names(bv)
+    result = []
+    for count, (start, end) in enumerate(index.outside(profile)):
+        check_cancelled(cancelled, count, "naming the sections of the coverage outside analysed code")
+        result.append((start, end, name_of(start)))
+    return result
 
 
 def _outside_warning(outside: int, records: int, slide_applied: bool) -> list[str]:
@@ -1338,7 +1434,7 @@ def load_coverage(
     mapped = _map(
         coverage, target, index, name, choose_module=choose_module, runtime_base=runtime_base, ask_base=ask_base
     )
-    outside = outside_ranges(bv, index, mapped.profile)
+    outside = outside_ranges(bv, index, mapped.profile, cancelled)
     coverage_set = make_set(
         registry,
         mapped.covered,
@@ -1430,11 +1526,11 @@ def _read_and_map(
     try:
         coverage = _read(path, target, limits, cancelled)
         outcome.source_format = coverage.source_format
-        return _map(coverage, target, index, os.path.basename(path) or path)
+        return _map(coverage, target, index, os.path.basename(outcome.path) or outcome.path)
     except OperationCancelled:
         raise
     except CoverageExplorerError as exc:
-        outcome.error = str(exc)
+        outcome.error = display_path(str(exc))
         return None
 
 
@@ -1487,11 +1583,14 @@ def load_directory(
             raise OperationCancelled("cancelled while loading the directory")
         if not combine and len(sets) >= room:
             for rest in paths[position - 1 :]:
-                outcomes.append(FileOutcome(rest, error=f"not loaded: at most {MAX_SETS} coverage sets can be kept"))
+                outcomes.append(
+                    FileOutcome(display_path(rest), error=f"not loaded: at most {MAX_SETS} coverage sets can be kept")
+                )
             break
+        shown = display_path(path)  # what reports, logs and the stored set show; ``path`` is only opened
         if progress is not None:
-            progress(f"loading {position}/{len(paths)}: {os.path.basename(path) or path}")
-        outcome = FileOutcome(path)
+            progress(f"loading {position}/{len(paths)}: {os.path.basename(shown) or shown}")
+        outcome = FileOutcome(shown)
         outcomes.append(outcome)
         mapped = _read_and_map(path, target, index, limits, outcome, cancelled)
         if mapped is None:
@@ -1533,7 +1632,7 @@ def load_directory(
     if combine:
         profile = union.result()
         covered = index.covered_by_profile(profile)
-        outside = outside_ranges(bv, index, profile)
+        outside = outside_ranges(bv, index, profile, cancelled)
         block_hits = _file_counts(index, profile, reached)
         item = make_set(
             registry,
@@ -2386,12 +2485,21 @@ def _match_label(result: LoadResult, module: Module) -> str:
     return result.match.reasons.get(module.id, "chosen")
 
 
-def ranges_markdown(bv: Any, index: ViewIndex, item: CoverageSet, row_limit: int | None = None) -> str:
+def ranges_markdown(
+    bv: Any,
+    index: ViewIndex,
+    item: CoverageSet,
+    row_limit: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> str:
     """Markdown section listing the coverage of ``item`` that lies outside analysed code."""
     if item.profile is None:
         return ""
     return ranges_to_markdown(
-        outside_ranges(bv, index, item.profile), title="Coverage outside analysed code", limit=row_limit, links=True
+        outside_ranges(bv, index, item.profile, cancelled),
+        title="Coverage outside analysed code",
+        limit=row_limit,
+        links=True,
     )
 
 

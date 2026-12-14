@@ -163,8 +163,12 @@ class ViewIndex:
         return {start for start, end in self._block_ends.items() if block_map.overlaps(start, end)}
 
     def _sorted_starts(self) -> list[int]:
-        if self._ordered is None:
-            self._ordered = sorted(self._block_ends)
+        ordered = self._ordered
+        if ordered is None:
+            # The index is shared between background tasks: publish ``_ordered``
+            # only after ``_long`` and ``_longest``, so that a thread that sees
+            # it set never reads the lookup tables of a half-built index.
+            ordered = sorted(self._block_ends)
             self._long = sorted(
                 (start, end) for start, end in self._block_ends.items() if end - start > LONG_BLOCK
             )
@@ -172,7 +176,8 @@ class ViewIndex:
                 (max(end - start, 1) for start, end in self._block_ends.items() if end - start <= LONG_BLOCK),
                 default=1,
             )
-        return self._ordered
+            self._ordered = ordered
+        return ordered
 
     def blocks_overlapping(self, start: int, end: int) -> list[int]:
         """Starts of the blocks that intersect ``[start, end)`` (an empty block counts as its first byte)."""

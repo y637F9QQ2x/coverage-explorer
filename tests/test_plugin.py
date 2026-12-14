@@ -517,3 +517,24 @@ def test_is_valid_callbacks_swallow_errors(view, monkeypatch):
         if entry["is_valid"] is not None:
             args = (view,) if entry["kind"] == "global" else (view, 0)
             assert entry["is_valid"](*args) is False
+
+
+def test_combine_refuses_an_expression_whose_stored_form_is_too_long(view, tmp_path, monkeypatch):
+    load(view, tmp_path, "a.drcov", [(0x1000, 4)])
+    evaluated = []
+    original = plugin.algebra.evaluate
+    monkeypatch.setattr(
+        plugin.algebra, "evaluate", lambda *args, **kwargs: evaluated.append(1) or original(*args, **kwargs)
+    )
+    bn.queue_answers("get_text_line_input", "|".join(["A"] * 2048))  # 4095 characters, 8189 once written out
+    run("Combine Coverage Sets...", view)
+    assert list(sets(view)) == ["A"] and evaluated == []
+    assert "once written out in full" in errors()[-1] and "Unexpected" not in errors()[-1]
+
+
+def test_list_coverage_sets_rebuilds_a_missing_summary(view, tmp_path):
+    load(view, tmp_path, "a.drcov", [(0x1000, 4)])
+    view.remove_metadata(adapter.SUMMARY_KEY)
+    assert adapter.stored_summaries(view) is None
+    run("List Coverage Sets", view)
+    assert [item["name"] for item in adapter.stored_summaries(view)] == ["A"]

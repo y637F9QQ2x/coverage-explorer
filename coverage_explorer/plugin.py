@@ -19,7 +19,7 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core import algebra
-from .core.errors import CoverageExplorerError
+from .core.errors import CoverageExplorerError, ExpressionError
 from .core.exporters import (
     frontier_to_csv,
     frontier_to_json,
@@ -282,7 +282,7 @@ def _choose_module(coverage: CoverageData, candidates: list[Module], match: Matc
     ]
     prompt = "No module in the coverage file matches this binary by PE header, name or size."
     if match.rejected:
-        prompt += " Rejected: " + "; ".join(match.rejected.values()) + "."
+        prompt += " Rejected: " + "; ".join(adapter.limit_reasons(match.rejected.values())) + "."
     if len(candidates) > len(shown):
         prompt += f" Showing the {len(shown)} modules with the most records of {len(candidates)}."
     choice = _choose(prompt + " Which module is this binary?", labels)
@@ -497,6 +497,12 @@ def combine_coverage_sets(bv: Any) -> None:
     if text is None or not text.strip():
         return
     node = algebra.parse(text)
+    expression = algebra.format_expression(node)
+    if len(expression) > algebra.MAX_EXPRESSION_LENGTH:  # the stored form must parse again later
+        raise ExpressionError(
+            f"the expression is longer than {algebra.MAX_EXPRESSION_LENGTH} characters once written out "
+            f"in full ({len(expression)}); use fewer operands"
+        )
     # Evaluating over empty sets is instant and reports unknown names before any work starts.
     algebra.evaluate(
         node, {item["name"]: frozenset() for item in items}, universe=frozenset(), touched=lambda blocks: set()
@@ -508,7 +514,13 @@ def combine_coverage_sets(bv: Any) -> None:
             registry, index = adapter.open_state(bv, _cancelled(task))
             adapter.ensure_room(registry)  # another command may have added a set since the check above
             bindings = registry.bindings_for(node)
-            blocks = algebra.evaluate(node, registry.mapping(), universe=index.universe(), touched=index.touched)
+            blocks = algebra.evaluate(
+                node,
+                registry.mapping(),
+                universe=index.universe(),
+                touched=index.touched,
+                cancelled=_cancelled(task),
+            )
             names = {written: registry.by_uid(uid).name for written, uid in bindings}  # type: ignore[union-attr]
             source = algebra.format_expression(node, names=names)
             item = registry.add(
@@ -517,7 +529,7 @@ def combine_coverage_sets(bv: Any) -> None:
                     blocks,
                     kind=KIND_EXPRESSION,
                     source=source,
-                    expression=algebra.format_expression(node),
+                    expression=expression,
                     bindings=bindings,
                 )
             )
@@ -648,7 +660,7 @@ def show_coverage_report(bv: Any) -> None:
             totals={"blocks": index.block_count, "blocks_covered": len(index.known(item.blocks))},
         )
         if item.profile is not None:
-            markdown += "\n" + adapter.ranges_markdown(bv, index, item, rows)
+            markdown += "\n" + adapter.ranges_markdown(bv, index, item, rows, _cancelled(task))
         adapter.show_report(bv, f"Coverage report {item.name}", markdown)
 
     _start("building the report", work)
@@ -906,7 +918,8 @@ def list_coverage_sets(bv: Any) -> None:
     def work(task: Any) -> None:
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
-            if adapter.validate_highlight(bv, registry):
+            # Saving also rebuilds a missing or invalid summary of the sets (see set_summaries).
+            if adapter.validate_highlight(bv, registry) or (len(registry) and adapter.stored_summaries(bv) is None):
                 adapter.save_registry(bv, registry)
         adapter.show_report(bv, "Coverage sets", adapter.sets_markdown(registry, index.block_count))
 

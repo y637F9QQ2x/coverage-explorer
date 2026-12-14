@@ -10,7 +10,7 @@ import time
 import pytest
 
 from coverage_explorer.core.algebra import format_expression, parse
-from coverage_explorer.core.errors import LimitError, NewerStateError, ParseError, UnknownSetError
+from coverage_explorer.core.errors import LimitError, NewerStateError, OperationCancelled, ParseError, UnknownSetError
 from coverage_explorer.core.index import ViewIndex
 from coverage_explorer.core.models import MAX_U64
 from coverage_explorer.core.profile import CoverageProfile
@@ -559,3 +559,40 @@ def test_display_falls_back_to_the_stored_source():
         CoverageSet("B", frozenset(), KIND_EXPRESSION, "kept", expression="A |", bindings=(("A", 1),))
     )
     assert registry._display(item) == "kept"
+
+
+# -- uids at the 64-bit limit; cancelling a refresh
+
+
+def test_a_uid_sequence_at_the_64_bit_limit_keeps_the_state_loadable():
+    for text in (_document(next_uid=MAX_U64), _with_set(uid=MAX_U64)):
+        registry = CoverageRegistry.from_json(text)
+        for name in ("N1", "N2", "N3"):
+            registry.add(CoverageSet(name, frozenset({1})))
+        uids = [item.uid for item in registry]
+        assert len(set(uids)) == len(uids) and all(0 < uid <= MAX_U64 for uid in uids)
+        again = CoverageRegistry.from_json(registry.to_json())  # never writes a next_uid from_json refuses
+        assert [item.uid for item in again] == uids
+        again.add(CoverageSet("N4", frozenset()))
+        assert len({item.uid for item in again}) == len(again)
+
+
+def test_an_exhausted_uid_sequence_never_reuses_a_uid_an_expression_still_names():
+    registry = _expression_registry()
+    removed = registry.get("A").uid
+    registry.remove("A")
+    registry._next_uid = MAX_U64
+    added = registry.add(CoverageSet("N", frozenset()))
+    assert added.uid != removed and added.uid not in {item.uid for item in registry if item is not added}
+    assert registry.missing_operands(registry.get("C")) == ["a"]
+
+
+def test_a_cancelled_refresh_changes_nothing():
+    registry = _expression_registry()
+    index = _index()
+    with pytest.raises(OperationCancelled):
+        registry.refresh(index, cancelled=lambda: True)
+    assert registry.analysis != index.fingerprint()
+    with pytest.raises(OperationCancelled):
+        registry.evaluate(index, cancelled=lambda: True)
+    assert registry.refresh(index, cancelled=lambda: False) and registry.analysis == index.fingerprint()

@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Mapping, Union
 
-from .errors import EvaluationError, ExpressionError, UnknownSetError
+from .errors import EvaluationError, ExpressionError, OperationCancelled, UnknownSetError
 
 __all__ = [
     "AND",
@@ -369,13 +369,13 @@ class _Resolver:
 
 def _combine(operator: str, left: set[int], right: AbstractSet[int]) -> set[int]:
     if operator == "|":
-        left |= right
+        left.update(right)
     elif operator == "&":
-        left &= right
+        left.intersection_update(right)
     elif operator == "-":
-        left -= right
+        left.difference_update(right)
     elif operator == "^":
-        left ^= right
+        left.symmetric_difference_update(right)
     else:
         raise ValueError(f"unknown operator {operator!r}")
     return left
@@ -390,6 +390,7 @@ def evaluate(
     *,
     universe: AbstractSet[int] | None = None,
     touched: TouchedFunction | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> set[int]:
     """Evaluate ``expression`` over ``sets`` and return a new set.
 
@@ -397,40 +398,90 @@ def evaluate(
     unambiguous.  ``universe`` (every analysed block) is needed by ``ALL`` and
     ``~``, and ``touched`` (blocks -> blocks of the functions they touch) by
     ``TOUCHED(...)``; without them those raise :class:`EvaluationError`.  The
-    input sets are never modified.
+    input sets are never modified.  ``cancelled`` is polled before each
+    operand; when it returns true :class:`OperationCancelled` is raised.
     """
     node = parse(expression) if isinstance(expression, str) else expression
     resolver = _Resolver(sets)
-    values: list[set[int]] = []
-    stack: list[tuple[Node, bool]] = [(node, False)]
-    while stack:
-        current, expanded = stack.pop()
-        if isinstance(current, Name):
-            if _is_universe(current.name) and current.name not in sets:
-                values.append(set(_need_universe(universe)))
+    # Streaming evaluation: an operation keeps one accumulator and folds every
+    # further operand into it as soon as that operand is known, and a set name
+    # is read in place (never copied) unless it becomes an accumulator, so the
+    # memory held at once is bounded by the nesting depth rather than by the
+    # number of operands.  A run of '~' is collapsed into one step.
+    # A frame is [node, index of the next operand, accumulator, parity of '~'].
+    frames: list[list[object]] = []
+    current: Node | None = node
+    value: AbstractSet[int] = frozenset()
+    owned = False
+    while True:
+        if current is not None:
+            if cancelled is not None and cancelled():
+                raise OperationCancelled("cancelled while evaluating a set expression")
+            if isinstance(current, Name):
+                if _is_universe(current.name) and current.name not in sets:
+                    value = _need_universe(universe)
+                else:
+                    value = resolver.get(current)
+                owned = False
+                current = None
+            elif isinstance(current, Operation):
+                frames.append([current, 0, None, 0])
+                current = current.first
+                continue
+            elif isinstance(current, Complement):
+                count = 0
+                inner: Node = current
+                while isinstance(inner, Complement):
+                    count += 1
+                    inner = inner.operand
+                frames.append([current, 0, None, count % 2])
+                current = inner
+                continue
             else:
-                values.append(set(resolver.get(current)))
-            continue
-        children = _children(current)
-        if not expanded:
-            stack.append((current, True))
-            stack.extend((child, False) for child in reversed(children))
-            continue
-        operands = values[-len(children) :]
-        del values[-len(children) :]
-        if isinstance(current, Operation):
-            result = operands[0]
-            for (operator, _), value in zip(current.rest, operands[1:], strict=True):
-                result = _combine(operator, result, value)
-        elif isinstance(current, Complement):
-            result = set(_need_universe(universe)) - operands[0]
+                if not isinstance(current, Call):
+                    raise TypeError(f"not an expression node: {type(current).__name__}")
+                frames.append([current, 0, None, 0])
+                current = current.operand
+                continue
+        if not frames:
+            return value if owned else set(value)  # type: ignore[return-value]
+        frame = frames[-1]
+        top = frame[0]
+        if isinstance(top, Operation):
+            position = frame[1]
+            assert isinstance(position, int)
+            if position == 0:
+                frame[2] = value if owned else set(value)
+            else:
+                accumulator = frame[2]
+                assert isinstance(accumulator, set)
+                _combine(top.rest[position - 1][0], accumulator, value)
+            value, owned = frozenset(), False  # drop the operand before evaluating the next one
+            if position < len(top.rest):
+                frame[1] = position + 1
+                current = top.rest[position][1]
+                continue
+            frames.pop()
+            accumulator = frame[2]
+            assert isinstance(accumulator, set)
+            value, owned = accumulator, True
+        elif isinstance(top, Complement):
+            frames.pop()
+            whole = _need_universe(universe)
+            if frame[3]:
+                result = set(whole)
+                result.difference_update(value)
+            else:  # an even number of '~' leaves the analysed part of the operand
+                result = value if owned else set(value)  # type: ignore[assignment]
+                assert isinstance(result, set)
+                result.intersection_update(whole)
+            value, owned = result, True
         else:
-            assert isinstance(current, Call)
+            assert isinstance(top, Call)
+            frames.pop()
             if touched is None:
-                raise EvaluationError(f"{current.function}(...) needs the analysis of the binary")
-            result = set(touched(frozenset(operands[0])))
-        values.append(result)
-    return values[0]
+                raise EvaluationError(f"{top.function}(...) needs the analysis of the binary")
+            value, owned = set(touched(frozenset(value))), True
 
 
 def _need_universe(universe: AbstractSet[int] | None) -> AbstractSet[int]:

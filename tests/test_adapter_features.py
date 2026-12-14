@@ -25,8 +25,16 @@ from samples import (
 )
 
 from coverage_explorer import bn_adapter as adapter
-from coverage_explorer.core.errors import ParseError
-from coverage_explorer.core.models import FORMAT_ADDRESS_LIST, FORMAT_DRCOV, FORMAT_MODULE_OFFSET, FrontierEntry, Module
+from coverage_explorer.core.errors import LimitError, OperationCancelled, ParseError
+from coverage_explorer.core.matching import MatchResult
+from coverage_explorer.core.models import (
+    FORMAT_ADDRESS_LIST,
+    FORMAT_DRCOV,
+    FORMAT_MODULE_OFFSET,
+    CoverageData,
+    FrontierEntry,
+    Module,
+)
 from coverage_explorer.core.parsers import parse_address_list, parse_drcov, parse_module_offset_text
 from coverage_explorer.core.profile import CoverageProfile
 from coverage_explorer.core.registry import (
@@ -1072,3 +1080,120 @@ def test_registry_copy_is_independent():
     duplicate.add(CoverageSet("B", frozenset()))
     assert registry.names() == ["A"] and duplicate.names() == ["A", "B"]
     assert (duplicate.image_base, duplicate.analysis, duplicate.next_name()) == (0x1000, "fp", "C")
+
+
+# -- names that are not valid Unicode, section lookups, long reason lists, summaries on the UI thread
+
+
+def test_directory_file_names_that_are_not_valid_unicode_never_reach_binary_ninja(view, tmp_path, monkeypatch):
+    directory = _corpus(tmp_path)
+    good = os.path.join(directory, "a.drcov")
+    odd = os.path.join(directory, "run\udcff.drcov")  # undecodable byte (POSIX) or unpaired UTF-16 (Windows)
+    missing = os.path.join(directory, "gone\ud800.drcov")
+    monkeypatch.setattr(adapter, "list_directory", lambda path: [good, odd, missing])
+    read = adapter._read
+    monkeypatch.setattr(adapter, "_read", lambda path, *rest: read(good if path == odd else path, *rest))
+    for combine in (False, True):
+        progress: list[str] = []
+        result = adapter.load_directory(
+            view, directory, CoverageRegistry(VIEW_BASE), combine=combine, progress=progress.append
+        )
+        assert result.loaded == 2
+        texts = progress + [adapter.describe_directory_load(result)]
+        texts += [field for outcome in result.files for field in (outcome.path, outcome.error)]
+        texts += [item.source for item in result.sets]
+        for text in texts:
+            text.encode("utf-8")  # Binary Ninja's strict UTF-8 encoding of every string it is given
+        assert progress[1].endswith(": run\ufffd.drcov") and "gone\ufffd.drcov" in result.files[2].error
+        assert os.path.basename(result.files[1].path) == "run\ufffd.drcov"
+    monkeypatch.setattr(adapter, "list_directory", lambda path: [missing])
+    with pytest.raises(adapter.AdapterError) as caught:
+        adapter.load_directory(view, directory, CoverageRegistry(VIEW_BASE), combine=False)
+    str(caught.value).encode("utf-8")
+
+
+def test_read_file_turns_a_path_the_system_cannot_take_into_an_adapter_error(tmp_path):
+    for path in (str(tmp_path / "nul\0name.drcov"), str(tmp_path / "gone\ud800.drcov")):
+        # NUL: ValueError everywhere; lone surrogate: UnicodeEncodeError on POSIX, FileNotFoundError on Windows.
+        with pytest.raises(adapter.AdapterError) as caught:
+            adapter.read_file(path, 100)
+        message = str(caught.value)
+        message.encode("utf-8")
+        assert message.startswith("cannot read ")
+        assert ("nul" in message and "name.drcov" in message) or "gone�.drcov" in message
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * 10)
+    with pytest.raises(LimitError):
+        adapter.read_file(str(big), 5)  # a ParseError is a ValueError, and still the limit error
+
+
+def test_outside_ranges_read_the_sections_once(tmp_path):
+    calls = []
+
+    class Counting(bn.FakeBinaryView):
+        def get_sections_at(self, addr):
+            calls.append(addr)
+            return super().get_sections_at(addr)
+
+    sections = [
+        bn.FakeSection(".text", 0x401000, 0x8000),
+        bn.FakeSection(".inner", 0x402000, 0x100),
+        bn.FakeSection(".empty", 0x403000, 0),
+        bn.FakeSection(".data", 0x409000, 0x1000),
+    ]
+    view = Counting(bytes(VIEW_SIZE), start=VIEW_BASE, sections=sections)
+    view.add_function(0x401000, "f", [(0x401000, 0x401010, [])])
+    starts = [0x400000, 0x401800, 0x402000, 0x4020FE, 0x402100, 0x403000, 0x408FFE, 0x409000, 0x40A000]
+    profile = CoverageProfile.from_records([(0x401000, 0x401010)] + [(start, start + 1) for start in starts])
+    index = adapter.build_index(view)
+    ranges = adapter.outside_ranges(view, index, profile)
+    assert calls == []
+    assert ranges == [(start, start + 1, adapter._section_name(view, start)) for start in starts]
+    names = [name for _, _, name in ranges]
+    assert names == ["", ".text", ".text, .inner", ".text, .inner", ".text", ".text", ".text", ".data", ""]
+    with pytest.raises(OperationCancelled):
+        adapter.outside_ranges(view, index, profile, cancelled=lambda: True)
+
+    class Unreadable(Counting):
+        @property
+        def sections(self):
+            raise RuntimeError("closed")
+
+    calls.clear()
+    view = Unreadable(bytes(VIEW_SIZE), start=VIEW_BASE, sections=sections)
+    view.add_function(0x401000, "f", [(0x401000, 0x401010, [])])
+    assert adapter.outside_ranges(view, adapter.build_index(view), profile) == ranges and len(calls) == len(starts)
+
+
+def test_module_reasons_are_capped_in_messages(monkeypatch):
+    assert adapter.limit_reasons(["a", "b"], 2) == ["a", "b"]
+    assert adapter.limit_reasons(["a", "b", "c"], 2, more="+{}") == ["a", "b", "+1"]
+    rejected = {number: f"reason {number}" for number in range(1000)}
+    warnings = tuple(f"warning {number}" for number in range(1000))
+    monkeypatch.setattr(
+        adapter, "match_modules_detailed", lambda modules, targets: MatchResult({}, {}, (), warnings, rejected)
+    )
+    coverage = CoverageData(modules=[Module(number, "x.exe", 0, 0x1000) for number in range(1000)])
+    with pytest.raises(adapter.AdapterError) as caught:
+        adapter._module_intervals(coverage, Module(0, "target.exe", VIEW_BASE, VIEW_SIZE), choose_module=None)
+    message = str(caught.value)
+    assert "reason 4;" in message and "reason 5;" not in message and "995 more" in message
+    assert len(message) < 400
+
+
+def test_set_summaries_never_decode_a_large_state_on_the_ui_thread(view, monkeypatch):
+    registry = CoverageRegistry(VIEW_BASE)
+    registry.add(CoverageSet("A", frozenset(range(VIEW_BASE, VIEW_BASE + 4000))))
+    adapter.save_registry(view, registry)
+    view.remove_metadata(adapter.SUMMARY_KEY)
+    assert adapter.stored_summaries(view) is None
+    assert [item["name"] for item in adapter.set_summaries(view)] == ["A"]  # a small state is still read
+
+    def refuse(bv):
+        raise AssertionError("the full state was decoded on the UI thread")
+
+    monkeypatch.setattr(adapter, "load_registry", refuse)
+    monkeypatch.setattr(adapter, "_MAX_SUMMARY_SIZE", 64)
+    assert adapter.set_summaries(view) == []
+    view.store_metadata(adapter.SUMMARY_KEY, "x" * 65)  # an oversized summary is ignored, as before
+    assert adapter.set_summaries(view) == [] and adapter.stored_summaries(view) is None

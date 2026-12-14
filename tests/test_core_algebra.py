@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import tracemalloc
+from collections.abc import Set as AbstractSet
 
 import pytest
 
@@ -32,7 +34,13 @@ from coverage_explorer.core.algebra import (
     tokenize,
     uses_analysis,
 )
-from coverage_explorer.core.errors import EvaluationError, ExpressionError, ParseError, UnknownSetError
+from coverage_explorer.core.errors import (
+    EvaluationError,
+    ExpressionError,
+    OperationCancelled,
+    ParseError,
+    UnknownSetError,
+)
 
 SETS = {"A": {1, 2, 3, 4}, "B": {3, 4, 5, 6}, "C": {1, 3, 5, 7}, "D": set(), "run_2": {9}}
 
@@ -476,3 +484,76 @@ def test_flat_expressions_follow_python_precedence():
         for _ in range(rng.randint(1, 6)):
             tokens += [rng.choice("|&-^"), rng.choice("ABCUE")]
         assert evaluate(" ".join(tokens), sets) == _reference(tokens, sets), tokens
+
+
+# -- streaming evaluation (memory, '~' runs, cancellation)
+
+
+class _CountingSet(AbstractSet):
+    """A read-only set that counts how often it is iterated (each iteration is one copy of it)."""
+
+    iterations = 0
+
+    def __init__(self, items) -> None:
+        self._items = frozenset(items)
+
+    def __contains__(self, item) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        type(self).iterations += 1
+        return iter(self._items)
+
+
+def test_a_long_union_does_not_keep_a_copy_of_every_operand():
+    big = frozenset(range(0, 20000 * 16, 16))
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        set(big)
+        one_copy = tracemalloc.get_traced_memory()[1]
+        tracemalloc.reset_peak()
+        result = evaluate(" | ".join(["A"] * 200), {"A": big})
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert result == big
+    assert peak < 8 * one_copy  # one accumulator, not 200 live copies
+
+
+def test_a_run_of_complements_reads_the_universe_once():
+    universe = _CountingSet(range(100))
+    operand = {1, 2, 3, 200}
+    for count in (1, 2, 3, 1001, 1002):
+        _CountingSet.iterations = 0
+        result = evaluate("~" * count + "A", {"A": operand}, universe=universe)
+        expected = set(range(100)) - operand if count % 2 else {1, 2, 3}
+        assert result == expected, count
+        assert _CountingSet.iterations <= 1, count
+    assert evaluate("~(~A | B) | ~~B", {"A": {1, 2}, "B": {2, 3, 9}}, universe=frozenset(range(5))) == {1, 2, 3}
+
+
+def test_evaluation_polls_cancellation_for_every_operand():
+    calls = []
+
+    def cancelled() -> bool:
+        calls.append(1)
+        return len(calls) > 3
+
+    with pytest.raises(OperationCancelled, match="evaluating a set expression"):
+        evaluate(" | ".join(["A"] * 50), {"A": {1}}, cancelled=cancelled)
+    assert len(calls) == 4
+    assert evaluate("A | ~B", {"A": {1}, "B": {2}}, universe={1, 2, 3}, cancelled=lambda: False) == {1, 3}
+
+
+def test_evaluation_never_changes_or_returns_its_inputs():
+    a, b = frozenset({1, 2}), {2, 3}
+    for text in ("A", "B", "ALL", "~~B", "A | B", "B - A", "TOUCHED(B)"):
+        result = evaluate(text, {"A": a, "B": b}, universe=b, touched=lambda blocks: blocks)
+        assert type(result) is set and result is not a and result is not b
+    assert a == {1, 2} and b == {2, 3}
+    with pytest.raises(TypeError, match="not an expression node"):
+        evaluate(object(), {})  # type: ignore[arg-type]

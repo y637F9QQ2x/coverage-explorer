@@ -24,11 +24,11 @@ import json
 import re
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from . import algebra
 from .algebra import is_reserved_name, is_valid_name
-from .errors import CoverageExplorerError, LimitError, NewerStateError, ParseError, UnknownSetError
+from .errors import CoverageExplorerError, LimitError, NewerStateError, OperationCancelled, ParseError, UnknownSetError
 from .index import ViewIndex
 from .models import MAX_U64, is_uint, module_basename
 from .profile import CoverageProfile
@@ -442,6 +442,20 @@ class CoverageRegistry:
     def next_uid(self) -> int:
         return self._next_uid
 
+    def _fresh_uid(self) -> int:
+        """A uid no set has and no expression refers to.
+
+        Normally the next one in sequence, so a removed set's uid is never given
+        out again.  Once the sequence reaches :data:`MAX_U64` (a stored state may
+        carry any 64-bit value) the smallest uid that no set has and no binding
+        names is used instead, so a stale binding never resolves to the new set.
+        """
+        if self._next_uid < MAX_U64 and self.by_uid(self._next_uid) is None:
+            return self._next_uid
+        taken = {item.uid for item in self._sets.values()}
+        taken.update(uid for item in self._sets.values() for _, uid in item.bindings)
+        return next(uid for uid in range(1, len(taken) + 2) if uid not in taken)
+
     def add(self, coverage_set: CoverageSet) -> CoverageSet:
         """Store ``coverage_set`` (it gets a fresh ``uid`` when it has none or a used one) and return it."""
         if not isinstance(coverage_set, CoverageSet):
@@ -453,8 +467,9 @@ class CoverageRegistry:
         if len(self._sets) >= MAX_SETS:
             raise ValueError(f"at most {MAX_SETS} coverage sets can be kept; remove some first")
         if coverage_set.uid == 0 or self.by_uid(coverage_set.uid) is not None:
-            coverage_set = dataclasses.replace(coverage_set, uid=self._next_uid)
-        self._next_uid = max(self._next_uid, coverage_set.uid + 1)
+            coverage_set = dataclasses.replace(coverage_set, uid=self._fresh_uid())
+        # Capped so that the stored state always holds a value from_json accepts.
+        self._next_uid = min(MAX_U64, max(self._next_uid, coverage_set.uid + 1))
         position = name_sequence_index(coverage_set.name)
         if position is not None:
             self._name_counter = max(self._name_counter, position + 1)
@@ -535,20 +550,21 @@ class CoverageRegistry:
             bindings.append((written, self._sets[algebra.resolve_name(written, known)].uid))
         return tuple(bindings)
 
-    def refresh(self, index: ViewIndex) -> bool:
+    def refresh(self, index: ViewIndex, cancelled: Callable[[], bool] | None = None) -> bool:
         """Map every set again onto the analysis in ``index``; returns whether anything changed.
 
         File sets with a profile get the blocks their coverage overlaps now;
         expression sets whose operands all still exist are evaluated again.
         Other sets keep their blocks.  Nothing is done when the analysis is the
         one the sets were last mapped onto (:attr:`analysis`), so the cost is
-        only paid after the analysis changed.
+        only paid after the analysis changed.  ``cancelled`` is polled while
+        expression sets are evaluated; a cancelled refresh changes nothing.
         """
         fingerprint = index.fingerprint()
         if fingerprint == self.analysis:
             return False
+        mapped = self._map(index, cancelled)
         self.analysis = fingerprint
-        mapped = self._map(index)
         for item in list(self._sets.values()):
             blocks = mapped[item.uid]
             unmapped = len(index.outside(item.profile)) if item.profile is not None else item.unmapped
@@ -556,7 +572,7 @@ class CoverageRegistry:
                 self._sets[item.name] = dataclasses.replace(item, blocks=blocks, unmapped=unmapped)
         return True
 
-    def _map(self, index: ViewIndex) -> dict[int, frozenset[int]]:
+    def _map(self, index: ViewIndex, cancelled: Callable[[], bool] | None = None) -> dict[int, frozenset[int]]:
         """``uid -> blocks`` of every set mapped onto ``index`` (see :meth:`refresh`), in insertion order."""
         current: dict[int, frozenset[int]] = {}
         universe: frozenset[int] | None = None
@@ -570,14 +586,18 @@ class CoverageRegistry:
                 operands = {written: current[uid] for written, uid in item.bindings}
                 try:
                     blocks = frozenset(
-                        algebra.evaluate(item.expression, operands, universe=universe, touched=index.touched)
+                        algebra.evaluate(
+                            item.expression, operands, universe=universe, touched=index.touched, cancelled=cancelled
+                        )
                     )
+                except OperationCancelled:
+                    raise
                 except CoverageExplorerError:
                     blocks = item.blocks
             current[item.uid] = blocks
         return current
 
-    def evaluate(self, index: ViewIndex) -> dict[str, frozenset[int]]:
+    def evaluate(self, index: ViewIndex, cancelled: Callable[[], bool] | None = None) -> dict[str, frozenset[int]]:
         """``name -> blocks`` the sets would have after :meth:`refresh` with ``index``, without changing them.
 
         ``index`` may hold only part of the analysis, such as the functions
@@ -587,7 +607,7 @@ class CoverageRegistry:
         that shares a block with the functions already in it.  Sets that a
         refresh leaves alone keep their stored blocks.
         """
-        mapped = self._map(index)
+        mapped = self._map(index, cancelled)
         return {item.name: mapped[item.uid] for item in self._sets.values()}
 
     def touched_depth(self) -> int:

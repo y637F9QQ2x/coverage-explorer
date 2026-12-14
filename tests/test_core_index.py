@@ -255,3 +255,21 @@ def test_fingerprint_follows_blocks_and_functions():
     other = ViewIndex()
     other.add_function(0x1000, "main", [(0x1000, 0x1010)])
     assert moved.fingerprint() != other.fingerprint() and ViewIndex().fingerprint().startswith("0:0:")
+
+
+def test_sorted_starts_publishes_the_order_only_after_the_lookup_tables():
+    """Another thread that sees ``_ordered`` set must never read the tables of a half-built index."""
+    index = ViewIndex()
+    index.add_function(0x1000, "f", [(0x1000, 0x1010), (0x2000, 0x2000 + LONG_BLOCK + 1)])
+    seen = []
+
+    class Spy(dict):
+        def items(self):
+            seen.append(index._ordered)
+            return super().items()
+
+    index._block_ends = Spy(index._block_ends)
+    index._ordered = None
+    assert index.blocks_overlapping(0x2100, 0x2101) == [0x2000]
+    assert seen and all(value is None for value in seen)
+    assert index._long == [(0x2000, 0x2000 + LONG_BLOCK + 1)] and index._longest == 0x10
