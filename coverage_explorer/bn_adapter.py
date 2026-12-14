@@ -1453,7 +1453,8 @@ def load_directory(
 
     With ``combine`` the files become one set whose hit count of a block is
     the number of files that reached it; otherwise every file becomes its own set (until
-    the set limit is reached).  Files that cannot be read or mapped are
+    the set limit is reached; the files after that are reported as not loaded
+    and are not read).  Files that cannot be read or mapped are
     reported, not fatal; nothing is asked interactively.  The sets are named
     but not added to ``registry``.  No parsed file is kept after it was
     mapped, and a combined load keeps only the running union of the files,
@@ -1472,7 +1473,10 @@ def load_directory(
         index = build_index(bv, cancelled)
     outcomes: list[FileOutcome] = []
     loaded: list[FileOutcome] = []
-    per_file: list[tuple[FileOutcome, _Mapped]] = []  # one set per file: kept, they become the sets
+    sets: list[CoverageSet] = []
+    # One set per file: each mapped file becomes its set at once, and no file is read once every free slot is used.
+    room = MAX_SETS - len(registry)  # at least 1 after ensure_room
+    scratch = registry.copy()  # names and ids continue where the registry's left off
     union = ProfileUnion()  # combined: the running union of the files' coverage ...
     reached: Counter[int] = Counter()  # ... and how many files covered each block
     records = 0
@@ -1481,6 +1485,10 @@ def load_directory(
     for position, path in enumerate(paths, 1):
         if cancelled is not None and cancelled():
             raise OperationCancelled("cancelled while loading the directory")
+        if not combine and len(sets) >= room:
+            for rest in paths[position - 1 :]:
+                outcomes.append(FileOutcome(rest, error=f"not loaded: at most {MAX_SETS} coverage sets can be kept"))
+            break
         if progress is not None:
             progress(f"loading {position}/{len(paths)}: {os.path.basename(path) or path}")
         outcome = FileOutcome(path)
@@ -1498,13 +1506,27 @@ def load_directory(
             formats.add(outcome.source_format)
             modules.update(module.name or module.path for module in mapped.modules)
         else:
-            per_file.append((outcome, mapped))
-        mapped = None  # a combined load keeps nothing of the file but the running totals
+            item = scratch.add(
+                make_set(
+                    scratch,
+                    mapped.covered,
+                    kind=KIND_FILE,
+                    source=outcome.path,
+                    source_format=outcome.source_format,
+                    module=", ".join(sorted({module.name or module.path for module in mapped.modules})),
+                    records=mapped.records,
+                    unmapped=len(index.outside(mapped.profile)),
+                    profile=mapped.profile,
+                    files=1,
+                )
+            )
+            outcome.set_name = item.name
+            sets.append(item)
+        mapped = None  # nothing of the file is kept but its set or the running totals
     if not loaded:
         first = next((outcome for outcome in outcomes if outcome.error), None)
         detail = f"; {os.path.basename(first.path)}: {first.error}" if first is not None else ""
         raise AdapterError(f"none of the {len(outcomes)} files in {directory} could be loaded{detail}")
-    sets: list[CoverageSet] = []
     rows: list[FunctionRow] = []
     outside: list[tuple[int, int, str]] = []
     lister = instruction_lister(bv)
@@ -1532,28 +1554,6 @@ def load_directory(
         rows = index.function_rows(
             covered, profile=profile, instructions=lister, block_hits=block_hits, cancelled=cancelled
         )
-    else:
-        scratch = registry.copy()  # names and ids continue where the registry's left off
-        for outcome, mapped in per_file:
-            if len(scratch) >= MAX_SETS:
-                outcome.error = f"not loaded: at most {MAX_SETS} coverage sets can be kept"
-                continue
-            item = scratch.add(
-                make_set(
-                    scratch,
-                    mapped.covered,
-                    kind=KIND_FILE,
-                    source=outcome.path,
-                    source_format=outcome.source_format,
-                    module=", ".join(sorted({module.name or module.path for module in mapped.modules})),
-                    records=mapped.records,
-                    unmapped=len(index.outside(mapped.profile)),
-                    profile=mapped.profile,
-                    files=1,
-                )
-            )
-            outcome.set_name = item.name
-            sets.append(item)
     return DirectoryResult(directory, sets, outcomes, combine, index.block_count, rows, outside, warnings)
 
 

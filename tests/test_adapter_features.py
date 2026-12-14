@@ -564,6 +564,48 @@ def test_a_directory_load_stops_at_the_set_limit(view, tmp_path):
     assert len(registry) == MAX_SETS - 1  # the sets are named but not added
 
 
+@pytest.mark.parametrize("free", [1, 2])
+def test_a_directory_load_reads_no_file_beyond_the_set_limit(view, tmp_path, monkeypatch, free):
+    # One set per file: a corpus larger than the free set slots must not be parsed and held in full.
+    directory = tmp_path / "large"
+    directory.mkdir()
+    (directory / "0000.bin").write_bytes(b"\x00\x01junk")  # fails, so it must not use up a slot
+    runs = [f"run{number:02d}.drcov" for number in range(40)]
+    for number, name in enumerate(runs):
+        (directory / name).write_bytes(view_drcov([(0x1000, 0x10), (0x2000 + 8 * (number % 2), 8)]))
+    registry = CoverageRegistry(VIEW_BASE)
+    for _ in range(MAX_SETS - free):
+        registry.add(make_set(registry, set(), kind=KIND_EXPRESSION))
+    reads: list[str] = []
+    read = adapter._read
+
+    def counting_read(path, *args, **kwargs):
+        reads.append(os.path.basename(path))
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_read", counting_read)
+    progress: list[str] = []
+    result = adapter.load_directory(view, str(directory), registry, combine=False, progress=progress.append)
+    assert reads == ["0000.bin"] + runs[:free]
+    assert len(progress) == 1 + free
+    assert len(result.sets) == free == result.loaded
+    assert [outcome.set_name for outcome in result.files[1 : 1 + free]] == [item.name for item in result.sets]
+    assert len(result.files) == 41
+    assert [os.path.basename(outcome.path) for outcome in result.files] == ["0000.bin"] + runs
+    assert "unrecognised coverage format" in result.files[0].error
+    assert all(
+        outcome.error == "not loaded: at most 256 coverage sets can be kept" and not outcome.set_name
+        for outcome in result.files[1 + free :]
+    )
+    assert len(registry) == MAX_SETS - free  # the sets are named but not added
+    text = adapter.describe_directory_load(result)
+    assert f"**Loaded {free} of 41 files** into separate sets" in text
+    assert f"{41 - free} files were not loaded" in text
+    for item in result.sets:
+        registry.add(item)  # every set the load made fits
+    assert len(registry) == MAX_SETS
+
+
 def test_directory_failures(view, tmp_path, monkeypatch):
     empty = tmp_path / "nothing"
     empty.mkdir()
