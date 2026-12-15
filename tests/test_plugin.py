@@ -265,6 +265,27 @@ def test_coverage_report(view, tmp_path):
     assert "## Coverage outside analysed code (0)" in contents
 
 
+@pytest.mark.parametrize("name", ["Show Coverage Report...", "List Coverage Sets"])
+def test_unreadable_stored_sets_are_not_overwritten_by_a_command(view, tmp_path, monkeypatch, name):
+    load(view, tmp_path, "a.drcov", [(0x1000, 0x10)])
+    loaded = sets(view)
+    before = view.metadata
+    original = view.query_metadata
+
+    def query(key):
+        if key == adapter.STATE_KEY:
+            raise TypeError("unknown metadata type")
+        return original(key)
+
+    monkeypatch.setattr(view, "query_metadata", query)
+    bn.queue_answers("get_choice_input", 0)
+    run(name, view)
+    assert any("cannot be read from the database" in text for text in errors())
+    assert view.metadata == before  # the stored sets were not replaced with an empty state
+    monkeypatch.setattr(view, "query_metadata", original)
+    assert sets(view) == loaded and adapter.set_count(view) == 1
+
+
 def test_report_row_limit_setting(view, tmp_path):
     bn.Settings().set_integer(plugin.SETTING_REPORT_ROWS, 1)  # clamped to 10 rows; the view has 3 functions
     load(view, tmp_path, "a.drcov", [(0x1000, 4)])

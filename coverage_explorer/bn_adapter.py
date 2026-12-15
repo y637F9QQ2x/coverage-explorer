@@ -996,18 +996,23 @@ def load_registry(bv: Any) -> CoverageRegistry:
     rebased since they were stored.  The stored state is decoded only when
     it changed since this session last decoded or saved it; otherwise a copy
     of that result is returned (changing it changes nothing stored).  State
-    written by a newer version of Coverage Explorer is refused with an
-    :class:`AdapterError` and left as it is.
+    written by a newer version of Coverage Explorer, and stored metadata
+    Binary Ninja cannot return at all, are refused with an
+    :class:`AdapterError` and left as they are.
     """
     base = image_base(bv)
     try:
         stored = bv.query_metadata(STATE_KEY)
     except KeyError:
         return CoverageRegistry(base)
-    except Exception as exc:  # undecodable metadata: Binary Ninja raises TypeError, ValueError, RecursionError, ...
-        # Not quarantined: a value that cannot be read cannot be copied either.  The next save replaces it.
-        log_error(f"the stored coverage sets cannot be read from the database ({exc!r}); starting with no sets")
-        return CoverageRegistry(base)
+    except (TypeError, ValueError, RecursionError) as exc:  # undecodable metadata (UnicodeDecodeError is a ValueError)
+        # Not quarantined (a value that cannot be read cannot be copied either) and not replaced: an empty
+        # registry returned here would be saved over the stored sets by the next command.  Any other failure
+        # (a closed or broken view) propagates as it is, so nothing is saved either.
+        raise AdapterError(
+            f"the stored coverage sets cannot be read from the database ({exc!r}). Nothing was changed; to start "
+            f"over without them, remove the metadata key '{STATE_KEY}' (bv.remove_metadata('{STATE_KEY}'))."
+        ) from None
     if not isinstance(stored, str):
         _quarantine(bv, stored, f"unexpected {type(stored).__name__} value")
         return CoverageRegistry(base)

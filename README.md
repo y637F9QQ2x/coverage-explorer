@@ -188,8 +188,9 @@ blocks that were split are counted correctly. Addresses are stored with the imag
 **File > Rebase** (or opening the database at another base) they are moved accordingly. If the stored state
 cannot be read, it is copied to `coverage_explorer.state.corrupt`, an error is logged and Coverage Explorer starts
 with no sets. State written by a newer version of Coverage Explorer is not touched: the commands stop with an error
-that asks for the plugin to be updated. State format 1 (basic blocks only, written by pre-release development
-builds) is still read.
+that asks for the plugin to be updated. Stored metadata that Binary Ninja cannot return at all is not touched
+either: the commands stop with an error instead of replacing it with an empty state. State format 1 (basic blocks
+only, written by pre-release development builds) is still read.
 
 Reading the analysis (every function, basic block and edge) takes a while on a large binary, so Coverage Explorer
 keeps what it read, per view, and watches the view for changes. It reads the analysis again only after Binary

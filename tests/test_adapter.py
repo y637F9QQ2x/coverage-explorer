@@ -234,7 +234,11 @@ def test_a_huge_non_string_state_is_kept_truncated(view, monkeypatch):
         ValueError("undecodable"),
     ],
 )
-def test_unreadable_state_metadata_starts_with_no_sets(view, monkeypatch, failure):
+def test_unreadable_state_metadata_is_refused_and_kept(view, monkeypatch, failure):
+    stored = CoverageRegistry()
+    stored.add(CoverageSet("A", frozenset({0x401000})))
+    adapter.save_registry(view, stored)
+    before = view.metadata
     original = view.query_metadata
 
     def query(key):
@@ -243,12 +247,37 @@ def test_unreadable_state_metadata_starts_with_no_sets(view, monkeypatch, failur
         return original(key)
 
     monkeypatch.setattr(view, "query_metadata", query)
-    registry = adapter.load_registry(view)
-    assert len(registry) == 0 and registry.image_base == VIEW_BASE
-    assert any("cannot be read from the database" in message for message in bn.find_logs("error"))
-    assert adapter.CORRUPT_KEY not in view.metadata  # nothing that could be copied
-    registry, index = adapter.open_state(view)  # the commands keep working
-    assert len(registry) == 0 and index.block_count == len(ALL_BLOCKS)
+    with pytest.raises(adapter.AdapterError, match="cannot be read from the database") as raised:
+        adapter.load_registry(view)
+    assert adapter.STATE_KEY in str(raised.value) and "Nothing was changed" in str(raised.value)
+    with pytest.raises(adapter.AdapterError, match="cannot be read from the database"):
+        adapter.open_state(view)  # the commands stop before they could save an empty state over the sets
+    # Nothing is quarantined (nothing could be copied), reset or written: the stored sets survive.
+    assert view.metadata == before and adapter.CORRUPT_KEY not in view.metadata
+    monkeypatch.setattr(view, "query_metadata", original)
+    registry, index = adapter.open_state(view)  # once the state can be read again, the sets are all there
+    assert registry.mapping() == {"A": frozenset({0x401000})} and index.block_count == len(ALL_BLOCKS)
+
+
+def test_other_state_metadata_failures_propagate_and_keep_the_sets(view, monkeypatch):
+    stored = CoverageRegistry()
+    stored.add(CoverageSet("A", frozenset({0x401000})))
+    adapter.save_registry(view, stored)
+    before = view.metadata
+    original = view.query_metadata
+
+    def query(key):
+        if key == adapter.STATE_KEY:
+            raise RuntimeError("the view is closed")
+        return original(key)
+
+    monkeypatch.setattr(view, "query_metadata", query)
+    for read in (adapter.load_registry, adapter.open_state):
+        with pytest.raises(RuntimeError, match="the view is closed"):
+            read(view)  # not taken for an empty state that the next save would store
+    assert view.metadata == before
+    monkeypatch.setattr(view, "query_metadata", original)
+    assert adapter.load_registry(view).mapping() == {"A": frozenset({0x401000})}
 
 
 # ---------------------------------------------------------- decoded state cache
