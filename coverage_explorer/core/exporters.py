@@ -17,6 +17,7 @@ import json
 import re
 from typing import Iterable, Mapping, Sequence, Union
 
+from .index import FRONTIER_BUDGET
 from .models import FrontierEntry, FunctionRow
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "address_link",
     "frontier_to_csv",
     "frontier_to_json",
+    "frontier_reach_note",
     "frontier_to_markdown",
     "inside_functions_to_markdown",
     "markdown_escape",
@@ -465,6 +467,17 @@ def _frontier_order(entries: Iterable[FrontierEntry], by_reach: bool) -> list[Fr
     return sorted(entries, key=lambda entry: (entry.block, entry.function))
 
 
+def frontier_reach_note(entries: Iterable[FrontierEntry]) -> str:
+    """A sentence saying for how many frontier blocks the reach estimate ran out of budget, or ``""``."""
+    missing = sum(1 for entry in entries if entry.unestimated)
+    if not missing:
+        return ""
+    return (
+        f"Reach was not estimated for at least {_count(missing, 'frontier block', 'frontier blocks')} "
+        f"(the budget of {FRONTIER_BUDGET} visited blocks was exhausted)."
+    )
+
+
 def frontier_to_markdown(
     entries: Iterable[FrontierEntry],
     *,
@@ -480,7 +493,7 @@ def frontier_to_markdown(
     lists covered blocks that end in a branch Binary Ninja did not resolve.
     """
     entries = list(entries)
-    by_reach = any(entry.behind is not None for entry in entries)
+    by_reach = any(entry.behind is not None or entry.unestimated for entry in entries)
     ordered = _frontier_order(entries, by_reach)
     lines = [f"# {markdown_escape(title)}", ""]
 
@@ -501,6 +514,9 @@ def frontier_to_markdown(
                 "Listed by the number of uncovered blocks that can be reached through each frontier block.",
                 "",
             ]
+        reach_note = frontier_reach_note(ordered)
+        if reach_note:
+            lines += [reach_note, ""]
         shown, omitted = _limit_rows(ordered, limit)
         if by_reach:
             lines += [
@@ -582,6 +598,7 @@ def frontier_to_json(
     ordered = _frontier_order(entries, False)
     document = {
         "format": FRONTIER_FORMAT,
+        "reach_not_estimated": sum(1 for entry in ordered if entry.unestimated),
         "version": REPORT_VERSION,
         "title": title,
         "metadata": _check_metadata(metadata),

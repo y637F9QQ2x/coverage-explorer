@@ -370,3 +370,29 @@ def test_frontier_json():
     ]
     assert document["frontier"][2]["uncovered_successors"][0]["uncovered_blocks_behind"] is None
     assert document["unresolved_branches"] == [{"block": "0x404000", "function_address": "0x404000", "function": "jumpy"}]
+
+
+def test_frontier_reports_note_an_exhausted_reach_budget():
+    from coverage_explorer.core.exporters import frontier_reach_note
+    from coverage_explorer.core.index import FRONTIER_BUDGET
+
+    assert frontier_reach_note(REACH) == ""
+    skipped = [
+        FrontierEntry(0x401000, 0x401000, "main", (0x401010,), (3,), 3),
+        FrontierEntry(0x405000, 0x405000, "late", (0x405010,), unestimated=True),
+        FrontierEntry(0x406000, 0x406000, "later", (0x406010,), unestimated=True),
+    ]
+    note = frontier_reach_note(skipped)
+    assert note == (
+        f"Reach was not estimated for at least 2 frontier blocks (the budget of {FRONTIER_BUDGET} visited blocks "
+        "was exhausted)."
+    )
+    assert "at least 1 frontier block " in frontier_reach_note(skipped[1:2])
+    text = frontier_to_markdown(skipped)
+    assert note in text and "| Uncovered blocks behind |" in text
+    # Even when no entry got an estimate, the column and the note say why the cells are empty.
+    only = frontier_to_markdown(skipped[1:])
+    assert "| Uncovered blocks behind |" in only and "at least 2 frontier blocks" in only
+    assert "not estimated" not in frontier_to_markdown(REACH)
+    assert json.loads(frontier_to_json(skipped))["reach_not_estimated"] == 2
+    assert json.loads(frontier_to_json(REACH))["reach_not_estimated"] == 0

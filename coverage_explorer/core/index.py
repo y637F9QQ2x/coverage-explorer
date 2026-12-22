@@ -378,7 +378,8 @@ class ViewIndex:
 
         With ``reach`` every entry tells how many uncovered blocks lie behind
         each uncovered successor (see :func:`~.frontier.reachable_uncovered`);
-        the estimate stops after :data:`FRONTIER_BUDGET` visited blocks.
+        the estimate stops after :data:`FRONTIER_BUDGET` visited blocks, and
+        the entries left without an estimate are marked ``unestimated``.
         ``cancelled`` is asked per frontier block and during the estimate (see
         :func:`~.errors.check_cancelled`).
         """
@@ -401,7 +402,11 @@ class ViewIndex:
             behind = reachable_uncovered(successors, covered, edges, budget, cancelled=cancelled)
             known = None not in counts and behind is not None
             reachable = tuple(count or 0 for count in counts) if known else ()
-            entries.append(FrontierEntry(block, function, name, successors, reachable, behind if known else None))
+            entries.append(
+                FrontierEntry(
+                    block, function, name, successors, reachable, behind if known else None, unestimated=not known
+                )
+            )
         return entries
 
     def unresolved_covered(self, covered: AbstractSet[int]) -> list[tuple[int, int, str]]:

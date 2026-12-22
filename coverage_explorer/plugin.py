@@ -21,6 +21,7 @@ from . import bn_adapter as adapter
 from .core import algebra
 from .core.errors import CoverageExplorerError, ExpressionError
 from .core.exporters import (
+    frontier_reach_note,
     frontier_to_csv,
     frontier_to_json,
     frontier_to_markdown,
@@ -716,7 +717,8 @@ def comment_coverage_frontier(bv: Any) -> None:
 
 def remove_frontier_comments(bv: Any) -> None:
     def work(task: Any) -> None:
-        count = adapter.remove_frontier_comments(bv)
+        with adapter.state_lock(bv):
+            count = adapter.remove_frontier_comments(bv, _cancelled(task))
         _done(f"Removed {count} frontier comments." if count else "There are no frontier comments.")
 
     _start("removing frontier comments", work)
@@ -781,6 +783,9 @@ def create_functions_at_unanalysed_coverage(bv: Any) -> None:
             registry, _ = adapter.open_state(bv, _cancelled(task))
         after = len(registry.get(name).blocks)
         note = f" {skipped} addresses were skipped (not executable, or already code)." if skipped else ""
+        left = adapter.not_tried(starts)
+        if left:
+            note += f" {left} addresses were not tried (at most {adapter.MAX_CREATED_FUNCTIONS} at once)."
         inside = (
             f" {len(found.inside)} ranges inside existing functions were left alone (see the report)."
             if found.inside
@@ -857,7 +862,8 @@ def export_coverage_frontier(bv: Any) -> None:
         else:
             text = frontier_to_markdown(entries, title=f"Coverage frontier: {item.name}", unresolved=unresolved)
         adapter.write_file(path, text.encode("utf-8"))
-        _done(f"Saved the frontier of set {name} ({len(entries)} blocks) to {path}.")
+        note = frontier_reach_note(entries)
+        _done(f"Saved the frontier of set {name} ({len(entries)} blocks) to {path}." + (f" {note}" if note else ""))
 
     _start("exporting the frontier", work)
 

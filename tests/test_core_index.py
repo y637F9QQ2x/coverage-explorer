@@ -273,3 +273,21 @@ def test_sorted_starts_publishes_the_order_only_after_the_lookup_tables():
     assert index.blocks_overlapping(0x2100, 0x2101) == [0x2000]
     assert seen and all(value is None for value in seen)
     assert index._long == [(0x2000, 0x2000 + LONG_BLOCK + 1)] and index._longest == 0x10
+
+
+def test_frontier_marks_the_entries_an_exhausted_reach_budget_left_unestimated(monkeypatch):
+    from coverage_explorer.core import index as index_module
+
+    index = ViewIndex()
+    # Two frontier blocks: 0x10 -> 0x14 and 0x20 -> 0x24, each with one uncovered block behind.
+    index.add_function(0x10, "f", [(0x10, 0x14), (0x14, 0x18)], [(0x10, 0x14)])
+    index.add_function(0x20, "g", [(0x20, 0x24), (0x24, 0x28)], [(0x20, 0x24)])
+    covered = {0x10, 0x20}
+    full = index.frontier(covered, reach=True)
+    assert [entry.unestimated for entry in full] == [False, False] and [entry.behind for entry in full] == [1, 1]
+    assert not any(entry.unestimated for entry in index.frontier(covered))  # no estimate asked for
+    # Each estimate visits a block twice (per successor and in total): the budget lasts for the first block only.
+    monkeypatch.setattr(index_module, "FRONTIER_BUDGET", 2)
+    first, second = index.frontier(covered, reach=True)
+    assert (first.behind, first.unestimated) == (1, False)
+    assert (second.behind, second.reachable, second.unestimated) == (None, (), True)

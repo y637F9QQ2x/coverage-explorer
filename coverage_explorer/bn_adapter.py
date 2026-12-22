@@ -34,7 +34,7 @@ from .core.errors import (
     ParseError,
     check_cancelled,
 )
-from .core.exporters import markdown_escape, ranges_to_markdown, to_markdown
+from .core.exporters import frontier_reach_note, markdown_escape, ranges_to_markdown, to_markdown
 from .core.index import InstructionLister, ViewIndex
 from .core.matching import PAGE_SIZE, MatchResult, align_up, match_modules_detailed, rebase_intervals, split_range
 from .core.models import (
@@ -102,6 +102,7 @@ __all__ = [
     "clear_highlight",
     "coverage_at",
     "create_functions",
+    "not_tried",
     "unanalysed_coverage",
     "describe_directory_load",
     "describe_load",
@@ -1029,6 +1030,11 @@ def load_registry(bv: Any) -> CoverageRegistry:
     except ParseError as exc:
         _quarantine(bv, stored, str(exc))
         return CoverageRegistry(base)
+    if registry.rebase_dropped:
+        log_warn(
+            f"the view was rebased since the coverage sets were stored; at least {registry.rebase_dropped} stored "
+            "addresses, ranges or hit counts would leave the 64-bit address space and were dropped"
+        )
     _remember_registry(bv, stored, base, registry)
     return registry
 
@@ -1144,8 +1150,15 @@ def open_state(bv: Any, cancelled: Callable[[], bool] | None = None) -> tuple[Co
     registry = load_registry(bv)
     index = current_index(bv, cancelled)
     if registry.refresh(index, cancelled):
+        _warn_evaluation_failures(registry)
         save_registry(bv, registry)
     return registry, index
+
+
+def _warn_evaluation_failures(registry: CoverageRegistry) -> None:
+    """Log the expression sets that could not be evaluated again and kept their stored blocks."""
+    for name, reason in registry.evaluation_failures.items():
+        log_warn(f"set {name} could not be computed again ({reason}); it keeps the blocks it had")
 
 
 def query_state(
@@ -1166,7 +1179,9 @@ def query_state(
     if index is None:
         registry, _ = open_state(bv, cancelled)
         return registry, registry.mapping()
-    return registry, registry.evaluate(index, cancelled)
+    mapped = registry.evaluate(index, cancelled)
+    _warn_evaluation_failures(registry)
+    return registry, mapped
 
 
 # --------------------------------------------------------------- loading
@@ -1240,6 +1255,7 @@ def _module_intervals(
     target: Module,
     *,
     choose_module: ModuleChooser | None,
+    overflow: list[int] | None = None,
 ) -> tuple[list[tuple[int, int]], Optional[MatchResult], list[Module]]:
     match = match_modules_detailed(coverage.modules, [target])
     mapping = dict(match.mapping)
@@ -1255,7 +1271,9 @@ def _module_intervals(
                 f"{target.name or 'the view'} by PE header, name or size{detail}"
             )
         mapping = {chosen.id: target.id}
-    intervals = rebase_intervals(coverage.blocks, mapping, {target.id: target.base}, keep_unsized=True)
+    intervals = rebase_intervals(
+        coverage.blocks, mapping, {target.id: target.base}, keep_unsized=True, overflow=overflow
+    )
     modules = [module for module in coverage.modules if module.id in mapping]
     return intervals, match, modules
 
@@ -1273,9 +1291,10 @@ def _map(
     warnings: list[str] = []
     slide: int | None = None
     match: MatchResult | None = None
+    overflow = [0]
     if coverage.source_format == FORMAT_ADDRESS_LIST:
         # Parsed with base 0, so the records hold the addresses as written.
-        intervals = rebase_intervals(coverage.blocks, {0: 0}, {0: 0}, keep_unsized=True)
+        intervals = rebase_intervals(coverage.blocks, {0: 0}, {0: 0}, keep_unsized=True, overflow=overflow)
         modules = [Module(0, target.name, target.base, target.size, target.path)]
         starts = [start for start, _ in intervals]
         blocks = index.blocks_map()
@@ -1305,8 +1324,13 @@ def _map(
             intervals = _shift_intervals(intervals, delta)
             slide = delta
     else:
-        intervals, match, modules = _module_intervals(coverage, target, choose_module=choose_module)
+        intervals, match, modules = _module_intervals(
+            coverage, target, choose_module=choose_module, overflow=overflow
+        )
         warnings += limit_reasons(match.warnings, more="{} more warnings about the coverage modules")
+    if overflow[0]:
+        warnings.append(f"skipped {overflow[0]} records whose address exceeds 64 bits")
+        log_warn(f"{name}: skipped {overflow[0]} coverage records whose address exceeds 64 bits")
     profile = CoverageProfile.from_records(intervals)
     covered = index.covered_by_profile(profile)
     if not covered:
@@ -2044,8 +2068,12 @@ def frontier_entries(
                 entry.reachable,
                 entry.behind,
                 branch,
+                entry.unestimated,
             )
         )
+    note = frontier_reach_note(entries)
+    if note:
+        log_warn(note)
     return entries
 
 
@@ -2100,12 +2128,16 @@ def annotate_frontier(
     return FrontierAnnotation(len(written), skipped, removed)
 
 
-def remove_frontier_comments(bv: Any) -> int:
-    """Delete every comment Coverage Explorer wrote on the frontier, in one undo step."""
+def remove_frontier_comments(bv: Any, cancelled: Callable[[], bool] | None = None) -> int:
+    """Delete every comment Coverage Explorer wrote on the frontier, in one undo step.
+
+    When ``cancelled`` stops it, the undo step is reverted and no comment changes.
+    """
     comments = _marker_comments(bv)
     if comments:
         with undo_group(bv):
-            for address in sorted(comments):
+            for count, address in enumerate(sorted(comments)):
+                check_cancelled(cancelled, count, "removing frontier comments")
                 bv.set_comment_at(address, "")
     bv.store_metadata(FRONTIER_KEY, 0)
     return len(comments)
@@ -2164,6 +2196,11 @@ def unanalysed_coverage(
     return result
 
 
+def not_tried(starts: Iterable[int]) -> int:
+    """How many distinct ``starts`` :func:`create_functions` leaves untried because of :data:`MAX_CREATED_FUNCTIONS`."""
+    return max(0, len(set(starts)) - MAX_CREATED_FUNCTIONS)
+
+
 def create_functions(
     bv: Any, starts: Iterable[int], index: ViewIndex | None = None, cancelled: Callable[[], bool] | None = None
 ) -> tuple[int, int]:
@@ -2172,11 +2209,17 @@ def create_functions(
     With ``index``, addresses inside the address range of a function of the
     index are skipped too: a function there would split that function.
     Returns ``(created, skipped)``; the caller waits for the analysis afterwards.
+    Addresses beyond the first :data:`MAX_CREATED_FUNCTIONS` are not tried
+    (a warning is logged; see :func:`not_tried`).
     When ``cancelled`` stops it, the undo step is reverted and no function is created.
     """
     created = skipped = 0
+    unique = sorted(set(starts))
+    left = not_tried(unique)
+    if left:
+        log_warn(f"{left} addresses were not tried: at most {MAX_CREATED_FUNCTIONS} functions are created at once")
     with undo_group(bv):
-        for count, address in enumerate(sorted(set(starts))[:MAX_CREATED_FUNCTIONS]):
+        for count, address in enumerate(unique[:MAX_CREATED_FUNCTIONS]):
             check_cancelled(cancelled, count, "creating functions")
             known = _function_at(bv, address) is not None or bool(bv.get_basic_blocks_at(address))
             known = known or (index is not None and index.enclosing_function(address) is not None)

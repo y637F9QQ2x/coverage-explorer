@@ -294,26 +294,43 @@ def _resolve(module_map: Mapping[int, int], base_addrs: Mapping[int, int]) -> di
     return bases
 
 
-def rebase(blocks: Iterable[Block], module_map: Mapping[int, int], base_addrs: Mapping[int, int]) -> list[int]:
+def rebase(
+    blocks: Iterable[Block],
+    module_map: Mapping[int, int],
+    base_addrs: Mapping[int, int],
+    *,
+    overflow: list[int] | None = None,
+) -> list[int]:
     """Absolute start address of every record whose module is mapped.
 
     ``base_addrs`` maps binary module ids to their base address.  Records of
     unmapped modules, and records whose address would not fit in 64 bits, are
-    left out; the order of the remaining records is kept.
+    left out; the order of the remaining records is kept.  ``overflow``, a
+    one-element list, is increased by the number of records left out because
+    their address would not fit in 64 bits.
     """
     bases = _resolve(module_map, base_addrs)
     addresses = []
     for module_id, offset, _ in blocks:
         base = bases.get(module_id)
-        if base is not None and base + offset <= MAX_U64:
+        if base is None:
+            continue
+        if base + offset <= MAX_U64:
             addresses.append(base + offset)
+        elif overflow is not None:
+            overflow[0] += 1
     return addresses
 
 
 def rebase_intervals(
-    blocks: Iterable[Block], module_map: Mapping[int, int], base_addrs: Mapping[int, int], *, keep_unsized: bool = False
+    blocks: Iterable[Block],
+    module_map: Mapping[int, int],
+    base_addrs: Mapping[int, int],
+    *,
+    keep_unsized: bool = False,
+    overflow: list[int] | None = None,
 ) -> list[tuple[int, int]]:
-    """Like :func:`rebase` but returns ``(start, end)`` with an exclusive end.
+    """Like :func:`rebase` (``overflow`` included) but returns ``(start, end)`` with an exclusive end.
 
     A record of unknown size (0) covers the single byte at its address, or,
     with ``keep_unsized``, is returned as the empty interval ``(start, start)``.
@@ -326,6 +343,8 @@ def rebase_intervals(
             continue
         start = base + offset
         if start > MAX_U64:
+            if overflow is not None:
+                overflow[0] += 1
             continue
         if size == 0 and keep_unsized:
             intervals.append((start, start))

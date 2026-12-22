@@ -256,3 +256,16 @@ def test_rebase_intervals_can_keep_unsized_records():
 
 def test_match_result_defaults():
     assert MatchResult({}, {}, (), ()).rejected == {}
+
+
+def test_rebase_counts_the_records_whose_address_overflows():
+    blocks = [Block(0, 0x10, 4), Block(0, MAX_U64, 4), Block(1, MAX_U64, 4), Block(0, MAX_U64 - 1, 0)]
+    overflow = [0]
+    # Module 1 is not mapped: its record is left out but is not an overflow.
+    assert rebase(blocks, {0: 0}, {0: 2}, overflow=overflow) == [0x12]
+    assert overflow == [2]
+    overflow = [0]
+    assert rebase_intervals(blocks, {0: 0}, {0: 2}, keep_unsized=True, overflow=overflow) == [(0x12, 0x16)]
+    assert overflow == [2]
+    assert rebase(blocks, {0: 0}, {0: 0}, overflow=overflow) == [0x10, MAX_U64, MAX_U64 - 1] and overflow == [2]
+    assert rebase_intervals(blocks, {0: 0}, {0: 2}) == [(0x12, 0x16)]  # the counter is optional

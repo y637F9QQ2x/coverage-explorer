@@ -250,8 +250,12 @@ class HighlightState:
         """Number of blocks and instructions painted."""
         return len(self.blocks) + len(self.instructions)
 
-    def shifted(self, delta: int) -> HighlightState:
-        """The state moved by ``delta`` bytes; what would leave the 64-bit address space is dropped."""
+    def shifted(self, delta: int, dropped: list[int] | None = None) -> HighlightState:
+        """The state moved by ``delta`` bytes; what would leave the 64-bit address space is dropped.
+
+        ``dropped``, a one-element list, is increased by the number of blocks
+        and instructions dropped.
+        """
 
         def move(address: int) -> int | None:
             moved = address + delta
@@ -267,6 +271,8 @@ class HighlightState:
             new, owner = move(address), move(function)
             if new is not None and owner is not None:
                 instructions[address] = (new, owner)
+        if dropped is not None:
+            dropped[0] += len(self.blocks) - len(blocks) + len(self.instructions) - len(instructions)
         return HighlightState(
             self.set_name,
             self.color,
@@ -402,6 +408,12 @@ class CoverageRegistry:
         self.image_base = image_base
         self.analysis = ""
         """Fingerprint of the analysis the sets were last mapped onto (see :meth:`refresh`)."""
+        self.rebase_dropped = 0
+        """Stored addresses, ranges and hit counts :meth:`from_json` dropped because the rebase moved them out of
+        the 64-bit address space."""
+        self.evaluation_failures: dict[str, str] = {}
+        """``name -> reason`` of the expression sets the last :meth:`refresh` or :meth:`evaluate` could not evaluate
+        again; they kept their stored blocks."""
         self._next_uid = 1
         self._name_counter = 0
 
@@ -576,6 +588,7 @@ class CoverageRegistry:
         """``uid -> blocks`` of every set mapped onto ``index`` (see :meth:`refresh`), in insertion order."""
         current: dict[int, frozenset[int]] = {}
         universe: frozenset[int] | None = None
+        failures: dict[str, str] = {}
         for item in self._sets.values():
             blocks = item.blocks
             if item.profile is not None:
@@ -592,9 +605,11 @@ class CoverageRegistry:
                     )
                 except OperationCancelled:
                     raise
-                except CoverageExplorerError:
+                except CoverageExplorerError as exc:
                     blocks = item.blocks
+                    failures[item.name] = str(exc)
             current[item.uid] = blocks
+        self.evaluation_failures = failures
         return current
 
     def evaluate(self, index: ViewIndex, cancelled: Callable[[], bool] | None = None) -> dict[str, frozenset[int]]:
@@ -727,6 +742,7 @@ class CoverageRegistry:
         if len(sets) > MAX_SETS:
             raise LimitError(f"stored state holds more than {MAX_SETS} sets")
         registry = cls(target_base)
+        dropped = [0]
         if version == STATE_VERSION:
             registry._next_uid = max(1, _expect_uint(document.get("next_uid", 1), "next_uid"))
             registry._name_counter = _expect_uint(document.get("name_counter", 0), "name_counter")
@@ -739,7 +755,12 @@ class CoverageRegistry:
             if not isinstance(item, dict):
                 raise ParseError(f"set {index} must be a JSON object")
             try:
-                coverage_set = _decode_set(item, index, version, delta)
+                coverage_set = _decode_set(item, index, version, delta, dropped)
+                if version == STATE_VERSION and (
+                    coverage_set.uid == 0 or registry.by_uid(coverage_set.uid) is not None
+                ):
+                    # add() would give it a fresh uid, and stored bindings would then name another set.
+                    raise ParseError(f"set {index} has a missing, zero or duplicate uid {coverage_set.uid!r}")
                 registry.add(coverage_set)
             except ParseError:
                 raise
@@ -755,7 +776,8 @@ class CoverageRegistry:
                 raise
             except (ValueError, TypeError) as exc:
                 raise ParseError(f"invalid highlight: {exc}") from None
-            registry.highlight = state.shifted(delta) if delta else state
+            registry.highlight = state.shifted(delta, dropped) if delta else state
+        registry.rebase_dropped = dropped[0]
         return registry
 
 
@@ -763,10 +785,13 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 3] + "..."
 
 
-def _shift_blocks(blocks: frozenset[int], delta: int) -> frozenset[int]:
+def _shift_blocks(blocks: frozenset[int], delta: int, dropped: list[int] | None = None) -> frozenset[int]:
     if not delta:
         return blocks
-    return frozenset(block + delta for block in blocks if 0 <= block + delta <= MAX_U64)
+    moved = frozenset(block + delta for block in blocks if 0 <= block + delta <= MAX_U64)
+    if dropped is not None:
+        dropped[0] += len(blocks) - len(moved)
+    return moved
 
 
 def _encode_block_hits(hits: Mapping[tuple[int, int], int]) -> list[int]:
@@ -779,7 +804,7 @@ def _encode_block_hits(hits: Mapping[tuple[int, int], int]) -> list[int]:
     return encoded
 
 
-def _decode_block_hits(value: object, delta: int) -> dict[tuple[int, int], int]:
+def _decode_block_hits(value: object, delta: int, dropped: list[int] | None = None) -> dict[tuple[int, int], int]:
     if not isinstance(value, list):
         raise ParseError("block hit counts must be an array")
     if len(value) > 3 * MAX_SET_BLOCKS:
@@ -796,13 +821,17 @@ def _decode_block_hits(value: object, delta: int) -> dict[tuple[int, int], int]:
         moved = start + delta
         if 0 <= moved and moved + length <= MAX_U64 + 1:
             hits[(moved, moved + length)] = count
+        elif dropped is not None:
+            dropped[0] += 1
     return hits
 
 
-def _decode_set(item: dict[str, Any], index: int, version: int, delta: int) -> CoverageSet:
+def _decode_set(
+    item: dict[str, Any], index: int, version: int, delta: int, dropped: list[int] | None = None
+) -> CoverageSet:
     profile = None
     if "profile" in item:
-        profile = CoverageProfile.decode(item["profile"]).shifted(delta)
+        profile = CoverageProfile.decode(item["profile"]).shifted(delta, dropped)
     expression = item.get("expression", "")
     bindings_value = item.get("bindings", [])
     if not isinstance(bindings_value, list) or len(bindings_value) > MAX_SETS:
@@ -818,7 +847,7 @@ def _decode_set(item: dict[str, Any], index: int, version: int, delta: int) -> C
         algebra.parse(expression)  # an ExpressionError is a ParseError
     return CoverageSet(
         name=item.get("name"),  # type: ignore[arg-type]
-        blocks=_shift_blocks(decode_blocks(item.get("blocks")), delta),
+        blocks=_shift_blocks(decode_blocks(item.get("blocks")), delta, dropped),
         kind=item.get("kind"),  # type: ignore[arg-type]
         source=item.get("source", ""),
         source_format=item.get("source_format", ""),
@@ -830,7 +859,7 @@ def _decode_set(item: dict[str, Any], index: int, version: int, delta: int) -> C
         files=item.get("files", 0),
         expression=expression,
         bindings=tuple(bindings),
-        block_hits=_decode_block_hits(item.get("block_hits", []), delta),
+        block_hits=_decode_block_hits(item.get("block_hits", []), delta, dropped),
     )
 
 

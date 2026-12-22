@@ -244,18 +244,27 @@ class CoverageProfile:
         pieces += [(address, address + 1) for address in self._points if address not in blocks]
         return merge_intervals(pieces)
 
-    def shifted(self, delta: int) -> CoverageProfile:
-        """The profile moved by ``delta`` bytes; what would leave the 64-bit address space is dropped."""
+    def shifted(self, delta: int, dropped: list[int] | None = None) -> CoverageProfile:
+        """The profile moved by ``delta`` bytes; what would leave the 64-bit address space is dropped.
+
+        ``dropped``, a one-element list, is increased by the number of ranges
+        cut or dropped and of points dropped.
+        """
         if not isinstance(delta, int) or isinstance(delta, bool):
             raise TypeError("delta must be an int")
         if delta == 0:
             return self
         ranges = []
+        lost = 0
         for start, end, depth in self.ranges():
             low, high = max(start + delta, 0), min(end + delta, _END)
             if low < high:
                 ranges.append((low, high, depth))
+            if (low, high) != (start + delta, end + delta) or low >= high:
+                lost += 1
         points = [(address + delta, count) for address, count in self.points() if 0 <= address + delta <= MAX_U64]
+        if dropped is not None:
+            dropped[0] += lost + len(self.points()) - len(points)
         return CoverageProfile(ranges, points)
 
     def iter_records(self) -> Iterator[tuple[int, int]]:

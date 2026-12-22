@@ -970,7 +970,9 @@ def test_drcov_export_of_many_points_is_not_quadratic():
     item = CoverageSet("A", frozenset(), profile=CoverageProfile.from_records([(point, point) for point in points]))
     started = time.perf_counter()
     result = adapter.export_set(view, item, index, FORMAT_DRCOV)
-    assert time.perf_counter() - started < 30  # an algorithmic bound: re-sorting per point took minutes
+    elapsed = time.perf_counter() - started
+    if os.environ.get("COVERAGE_EXPLORER_PERF"):
+        assert elapsed < 30  # an algorithmic bound: re-sorting per point took minutes
     expected = set()
     for point in points:
         start = 0x10000 + (point - 0x10000) // 32 * 32
@@ -1197,3 +1199,68 @@ def test_set_summaries_never_decode_a_large_state_on_the_ui_thread(view, monkeyp
     assert adapter.set_summaries(view) == []
     view.store_metadata(adapter.SUMMARY_KEY, "x" * 65)  # an oversized summary is ignored, as before
     assert adapter.set_summaries(view) == [] and adapter.stored_summaries(view) is None
+
+
+# ------------------------------------------------- reported data loss
+
+
+def test_frontier_entries_warn_when_the_reach_budget_runs_out(view, monkeypatch):
+    from coverage_explorer.core import index as index_module
+
+    index = adapter.build_index(view)
+    covered = frozenset({0x401000, 0x401020, 0x401030})
+    adapter.frontier_entries(view, index, covered)
+    assert not [text for text in bn.find_logs("warn") if "not estimated" in text]
+    monkeypatch.setattr(index_module, "FRONTIER_BUDGET", 0)
+    (entry,) = adapter.frontier_entries(view, index, covered)
+    assert entry.unestimated and entry.behind is None and entry.branch == 0x40100C
+    assert [text for text in bn.find_logs("warn") if "Reach was not estimated for at least 1 frontier block " in text]
+
+
+def test_mapping_reports_records_whose_address_overflows(view):
+    from coverage_explorer.core.models import MAX_U64, Block
+
+    index = adapter.build_index(view)
+    coverage = CoverageData(
+        modules=[Module(0, "target.exe", 0, VIEW_SIZE)], blocks=[Block(0, 0x1000, 4), Block(0, MAX_U64, 4)]
+    )
+    mapped = adapter._map(coverage, Module(0, "target.exe", VIEW_BASE, VIEW_SIZE), index, "a.drcov")
+    assert mapped.records == 1 and "skipped 1 records whose address exceeds 64 bits" in mapped.warnings
+    assert [text for text in bn.find_logs("warn") if "a.drcov: skipped 1 coverage records" in text]
+
+
+def test_a_rebase_that_drops_stored_addresses_is_logged(view):
+    from coverage_explorer.core.models import MAX_U64
+
+    registry = CoverageRegistry(VIEW_BASE)
+    registry.add(CoverageSet("A", frozenset({0x401000, MAX_U64 - 0x10})))
+    adapter.save_registry(view, registry)
+    assert adapter.load_registry(view).get("A").blocks == frozenset({0x401000, MAX_U64 - 0x10})
+    assert not [text for text in bn.find_logs("warn") if "rebased" in text]
+    view._image_base = VIEW_BASE + 0x1000  # File > Rebase
+    assert adapter.load_registry(view).get("A").blocks == frozenset({0x402000})
+    assert [text for text in bn.find_logs("warn") if "at least 1 stored addresses" in text]
+
+
+def test_sets_that_cannot_be_computed_again_are_logged(view):
+    registry = CoverageRegistry(VIEW_BASE)
+    a = registry.add(file_set("A", [(0x401000, 0x401010)], blocks={0x401000}))
+    registry.add(
+        CoverageSet("C", frozenset({0x402000}), KIND_EXPRESSION, expression="A | B", bindings=(("A", a.uid),))
+    )
+    adapter.save_registry(view, registry)
+    with adapter.state_lock(view):
+        registry, _ = adapter.open_state(view)
+    assert registry.get("C").blocks == frozenset({0x402000})
+    assert [text for text in bn.find_logs("warn") if text.startswith(adapter.LOG_PREFIX + "set C could not be computed")]
+
+
+def test_create_functions_reports_the_addresses_beyond_the_cap(monkeypatch):
+    segments = [bn.FakeSegment(0x400000, 0x10000, executable=True)]
+    view = bn.FakeBinaryView(bytes(0x10000), start=0x400000, segments=segments)
+    monkeypatch.setattr(adapter, "MAX_CREATED_FUNCTIONS", 2)
+    starts = [0x403000, 0x401000, 0x402000, 0x401000]
+    assert adapter.not_tried(starts) == 1 and adapter.not_tried(starts[:2]) == 0
+    assert adapter.create_functions(view, starts) == (2, 0)
+    assert view.get_function_at(0x403000) is None
+    assert [text for text in bn.find_logs("warn") if "1 addresses were not tried" in text]

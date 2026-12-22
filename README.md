@@ -5,6 +5,11 @@ executed blocks, the instructions that ran), combines coverage sets with set alg
 and lists the coverage frontier: covered blocks with a successor that was never reached, ranked by how much
 uncovered code lies behind it.
 
+## Installation
+
+Install it through the Extension Manager (**Plugins > Manage Extensions**), or clone this repository into
+Binary Ninja's user plugins folder.
+
 ## Quick start
 
 1. Record coverage of the program, for example with DynamoRIO:
@@ -214,7 +219,7 @@ is the whole analysis read.
 
 The algorithms and parsers live in `coverage_explorer/core/` and use only the Python standard library; the
 Binary Ninja glue is in `bn_adapter.py` and `plugin.py`. The tests run against a fake `binaryninja` module, as in
-CI (Python 3.10 to 3.13 on Linux, Windows and macOS):
+CI (Python 3.10 to 3.13 on Linux and Windows):
 
 ```
 python -m pip install pytest "coverage[toml]"

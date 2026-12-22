@@ -215,7 +215,8 @@ class FrontierEntry:
     blocks of the function can be reached through it, and ``behind`` how many
     are reachable through any of them (empty and ``None`` when not computed).
     ``branch`` is the address of the block's last instruction (the branch),
-    when known.
+    when known.  ``unestimated`` is true when the reach estimate was asked
+    for but its visit budget ran out before this block was estimated.
     """
 
     block: int
@@ -225,3 +226,4 @@ class FrontierEntry:
     reachable: tuple[int, ...] = ()
     behind: int | None = None
     branch: int | None = None
+    unestimated: bool = False

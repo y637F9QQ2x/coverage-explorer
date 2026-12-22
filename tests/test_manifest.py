@@ -74,7 +74,7 @@ def test_types(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.5" == __version__
+    assert manifest["version"] == "1.0.6" == __version__
 
 
 def test_name(manifest):
@@ -176,6 +176,7 @@ def test_coverage_configuration_enforces_the_core_threshold():
 def test_ci_runs_the_full_matrix_and_release_uses_the_plugin_action():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci and "fail-fast: false" in ci
     assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci
     release = _read(os.path.join(".github", "workflows", "release.yml"))

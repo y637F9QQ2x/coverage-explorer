@@ -494,3 +494,31 @@ def test_module_chooser_explains_rejections_and_truncation(monkeypatch):
     assert "Rejected: size 0x1000 differs from the binary's 0x9000." in seen["prompt"]
     assert "Showing the 200 modules with the most records of 250." in seen["prompt"]
     assert len(seen["choices"]) == 200 and seen["choices"][0] == "m0.dll (1 records)"
+
+
+def test_create_functions_says_how_many_addresses_were_not_tried(view, tmp_path, monkeypatch):
+    load(view, tmp_path, "a.drcov", [(0x1000, 0x10), (0x4000, 0x4), (0x4100, 0x4)])
+    monkeypatch.setattr(adapter, "MAX_CREATED_FUNCTIONS", 1)
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("show_message_box", YES)
+    run("Create Functions at Unanalysed Coverage...", view)
+    assert view.get_function_at(0x404000) is not None and view.get_function_at(0x404100) is None
+    assert "Created 1 functions. 1 addresses were not tried (at most 1 at once)." in last_text()
+
+
+@pytest.mark.parametrize("choice, extension", [(0, "csv"), (1, "json"), (2, "md")])
+def test_export_frontier_says_when_the_reach_budget_ran_out(view, tmp_path, monkeypatch, choice, extension):
+    from coverage_explorer.core import index as index_module
+
+    load(view, tmp_path, "a.drcov", [(0x1000, 0x10), (0x1020, 0x20)])
+    monkeypatch.setattr(index_module, "FRONTIER_BUDGET", 0)
+    target = tmp_path / f"frontier.{extension}"
+    bn.queue_answers("get_choice_input", 0, choice)
+    bn.queue_answers("get_save_filename_input", str(target))
+    run("Export Coverage Frontier...", view)
+    assert errors() == [] and "Reach was not estimated for at least 1 frontier block " in last_text()
+    text = target.read_text(encoding="utf-8")
+    if extension == "json":
+        assert json.loads(text)["reach_not_estimated"] == 1
+    elif extension == "md":
+        assert "Reach was not estimated for at least 1 frontier block " in text

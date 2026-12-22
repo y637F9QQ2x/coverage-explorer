@@ -596,3 +596,63 @@ def test_a_cancelled_refresh_changes_nothing():
     with pytest.raises(OperationCancelled):
         registry.evaluate(index, cancelled=lambda: True)
     assert registry.refresh(index, cancelled=lambda: False) and registry.analysis == index.fingerprint()
+
+
+def test_from_json_counts_what_a_rebase_drops():
+    top = MAX_U64 + 1
+    registry = CoverageRegistry(0)
+    profile = CoverageProfile([(0x1000, 0x1010, 1), (top - 0x10, top, 1)], [(top - 4, 1)])
+    registry.add(
+        CoverageSet(
+            "A",
+            frozenset({0x1000, top - 0x10}),
+            profile=profile,
+            block_hits={(0x1000, 0x1010): 2, (top - 0x10, top): 3},
+        )
+    )
+    registry.highlight = HighlightState("A", "Green", frozenset({0x1000, top - 0x10}))
+    text = registry.to_json()
+    assert CoverageRegistry.from_json(text, image_base=0).rebase_dropped == 0
+    moved = CoverageRegistry.from_json(text, image_base=0x100)
+    item = moved.get("A")
+    assert item.blocks == frozenset({0x1100}) and item.block_hits == {(0x1100, 0x1110): 2}
+    assert moved.highlight.blocks == frozenset({0x1100})
+    # One block, one hit count, one range, one point and one highlighted block.
+    assert moved.rebase_dropped == 5
+    assert CoverageRegistry(0).rebase_dropped == 0
+
+
+def test_refresh_reports_expression_sets_it_could_not_evaluate_again():
+    index = ViewIndex()
+    index.add_function(0x1000, "f", [(0x1000, 0x1010), (0x1010, 0x1020)])
+    registry = CoverageRegistry(0)
+    a = registry.add(CoverageSet("A", frozenset({0x1000}), profile=CoverageProfile([(0x1000, 0x1004, 1)])))
+    # The bindings do not cover B, so evaluating the expression again fails.
+    registry.add(
+        CoverageSet("C", frozenset({0x1010}), kind=KIND_EXPRESSION, expression="A | B", bindings=(("A", a.uid),))
+    )
+    assert registry.evaluation_failures == {}
+    assert registry.refresh(index) is True
+    assert registry.get("C").blocks == frozenset({0x1010})  # kept as stored
+    assert set(registry.evaluation_failures) == {"C"} and "B" in registry.evaluation_failures["C"]
+    assert registry.evaluate(index)["C"] == frozenset({0x1010}) and set(registry.evaluation_failures) == {"C"}
+    registry.remove("C")
+    registry.evaluate(index)
+    assert registry.evaluation_failures == {}
+
+
+@pytest.mark.parametrize("uids", [(1, 1), (0, 2), (3, 0)])
+def test_from_json_refuses_zero_or_duplicate_uids(uids):
+    registry = CoverageRegistry(0)
+    registry.add(CoverageSet("A", frozenset({0x10})))
+    registry.add(CoverageSet("B", frozenset({0x20})))
+    document = json.loads(registry.to_json())
+    for item, uid in zip(document["sets"], uids):
+        item["uid"] = uid
+    with pytest.raises(ParseError, match="uid"):
+        CoverageRegistry.from_json(json.dumps(document))
+    # Version 1 documents have no uids: their sets are numbered when read.
+    document["version"] = 1
+    for item in document["sets"]:
+        item.pop("uid")
+    assert [item.uid for item in CoverageRegistry.from_json(json.dumps(document))] == [1, 2]

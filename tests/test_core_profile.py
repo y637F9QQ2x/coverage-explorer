@@ -225,3 +225,21 @@ def test_random_profiles_agree_with_a_byte_map():
             assert profile.covers(start, end) == any(depth[byte] or points[byte] for byte in span)
             assert profile.hits(start, end) == max([depth[byte] for byte in span] + [points[byte] for byte in span])
         assert CoverageProfile.decode(profile.encode()) == profile
+
+
+def test_shifted_counts_what_leaves_the_address_space():
+    top = MAX_U64 + 1
+    ranges = [(0x10, 0x20, 1), (top - 0x30, top - 0x20, 1), (top - 0x10, top, 1)]
+    profile = CoverageProfile(ranges, [(0x40, 1), (top - 1, 2)])
+    dropped = [0]
+    moved = profile.shifted(0x8, dropped)
+    # The last range is cut at the top and the last point drops out.
+    assert moved.ranges() == [(0x18, 0x28, 1), (top - 0x28, top - 0x18, 1), (top - 0x8, top, 1)]
+    assert moved.points() == [(0x48, 1)] and dropped == [2]
+    dropped = [0]
+    # The last range leaves completely, the middle one is cut, the last point drops out.
+    assert profile.shifted(0x28, dropped).ranges() == [(0x38, 0x48, 1), (top - 0x8, top, 1)] and dropped == [3]
+    dropped = [0]
+    assert profile.shifted(-0x18, dropped).ranges()[0] == (0, 0x8, 1) and dropped == [1]
+    assert profile.shifted(0, dropped) is profile and dropped == [1]
+    assert profile.shifted(0x8).points() == [(0x48, 1)]  # the counter is optional

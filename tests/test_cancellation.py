@@ -288,3 +288,25 @@ def test_a_cancelled_export_writes_no_file_and_shows_no_error(registered, view, 
     assert len(bn.message_boxes) == boxes  # neither an error nor a "saved" message
     assert any("cancelled while exporting the coverage set" in message for message in bn.find_logs("info"))
     assert not bn.find_logs("error")
+
+
+def test_a_cancelled_frontier_comment_removal_changes_no_comment(every_item, view):
+    for address in (0x401000, 0x402000, 0x403000):
+        view.set_comment_at(address, adapter.FRONTIER_MARKER + ": A] uncovered successors: 0x1")
+    adapter.annotate_frontier(view, [], "A")  # nothing on the frontier: the comments are stale
+    for address in (0x401000, 0x402000, 0x403000):
+        view.set_comment_at(address, adapter.FRONTIER_MARKER + ": A] uncovered successors: 0x1")
+    before = view.address_comments
+    for polls in range(3):
+        with pytest.raises(OperationCancelled, match="removing frontier comments"):
+            adapter.remove_frontier_comments(view, After(polls))
+        assert view.address_comments == before
+    assert adapter.remove_frontier_comments(view, After(3)) == 3 and adapter.frontier_comment_count(view) == 0
+
+
+def test_the_remove_frontier_comments_command_can_be_cancelled(registered, view, monkeypatch):
+    view.set_comment_at(0x401000, adapter.FRONTIER_MARKER + ": A] uncovered successors: 0x1")
+    monkeypatch.setattr(plugin, "_cancelled", lambda task: lambda: True)  # Cancel pressed at once
+    _run("Remove Frontier Comments", view)
+    assert view.get_comment_at(0x401000).startswith(adapter.FRONTIER_MARKER)
+    assert any("cancelled while removing frontier comments" in message for message in bn.find_logs("info"))
