@@ -884,6 +884,10 @@ class FakeBinaryView:
         self.analysis_state = AnalysisState.IdleState
         self.analysis_waits = 0
         self.on_analysis_wait: Callable[[], None] | None = None
+        # update_analysis: how often it was called; a hook set here decides the analysis state instead of the
+        # fake finishing the analysis at once (which counts as a wait, like update_analysis_and_wait).
+        self.analysis_updates = 0
+        self.on_analysis_update: Callable[[], None] | None = None
         self.committed: list[Any] = []
         # Off by default: most tests change the fake's internals directly, which Binary Ninja never reports.
         self.notifications_enabled = False
@@ -966,6 +970,13 @@ class FakeBinaryView:
     @property
     def analysis_progress(self) -> AnalysisProgress:
         return AnalysisProgress(self.analysis_state)
+
+    def update_analysis(self) -> None:
+        self.analysis_updates += 1
+        if self.on_analysis_update is not None:
+            self.on_analysis_update()
+            return
+        self.update_analysis_and_wait()
 
     def update_analysis_and_wait(self) -> None:
         self.analysis_waits += 1

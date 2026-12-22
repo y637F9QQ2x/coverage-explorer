@@ -211,6 +211,11 @@ is the whole analysis read.
 
 - Only the module that corresponds to the open view is mapped; records of other modules are ignored.
 - At most 256 coverage sets are kept per database; a directory loaded as one combined set counts as one.
+- Load Coverage Directory... reads only the files directly in the chosen directory (not its subdirectories) and
+  skips hidden files (names starting with `.`) and empty files. It reads at most 10000 files per load, in name
+  order; the files after those are left out with a warning in the report and the log.
+- Create Functions at Unanalysed Coverage... creates at most 10000 functions per run; the report states how many
+  addresses were not tried.
 - An expression set whose operand was removed keeps its blocks but is no longer recomputed after reanalysis.
 - Undo reverts highlights and comments; the record of what Coverage Explorer highlighted is checked against the
   actual colors before it is used, so an undone highlight is not reported or cleared again.

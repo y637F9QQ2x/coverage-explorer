@@ -324,7 +324,7 @@ def _analysis_choice(bv: Any) -> bool | None:
 def _prepare(bv: Any, task: Any, wait: bool) -> None:
     if wait:
         task.progress = f"{TITLE}: waiting for the analysis to finish"
-        adapter.wait_for_analysis(bv)
+        adapter.wait_for_analysis(bv, _cancelled(task))
 
 
 def _cancelled(task: Any) -> Callable[[], bool]:
@@ -389,30 +389,34 @@ def load_coverage_file(bv: Any) -> None:
     def work(task: Any) -> None:
         _prepare(bv, task, wait)
         _phase(task, f"loading {os.path.basename(path)}")
+        # The file is read and mapped without the state lock: the module and base prompts may stay open for
+        # long, and other commands on this view must not wait for them.  The set is added under the lock.
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
-            result = adapter.load_coverage(
-                bv,
-                path,
-                registry,
-                limits=limits,
-                choose_module=_choose_module,
-                cancelled=_cancelled(task),
-                ask_base=_ask_base,
-                index=index,
+        result = adapter.load_coverage(
+            bv,
+            path,
+            registry,
+            limits=limits,
+            choose_module=_choose_module,
+            cancelled=_cancelled(task),
+            ask_base=_ask_base,
+            index=index,
+        )
+        if adapter.analysis_busy(bv):
+            result.warnings.append(
+                "the analysis was still running; blocks it finds later are added the next time a command "
+                "uses this set"
             )
-            if adapter.analysis_busy(bv):
-                result.warnings.append(
-                    "the analysis was still running; blocks it finds later are added the next time a command "
-                    "uses this set"
-                )
-            item = registry.add(result.coverage_set)
+        with adapter.state_lock(bv):
+            registry, current = adapter.open_state(bv, _cancelled(task))
+            item = adapter.add_new_set(registry, result.coverage_set, current, mapped_on=index)
             result.coverage_set = item
             if auto:
                 _phase(task, f"highlighting set {item.name}")
                 adapter.apply_highlight(
-                    bv, registry, item.name, color, index=index, style=style, lister=adapter.instruction_lister(bv),
-                    cancelled=_cancelled(task),
+                    bv, registry, item.name, color, index=current, style=style,
+                    lister=adapter.instruction_lister(bv), cancelled=_cancelled(task),
                 )
                 _save_after_highlight(bv, registry)
             else:
@@ -595,18 +599,20 @@ def highlight_coverage_set(bv: Any) -> None:
     color, style = _color_name(bv), _style(bv)
 
     def work(task: Any) -> None:
+        result = None
         with adapter.state_lock(bv):
             registry, index = adapter.open_state(bv, _cancelled(task))
             item = registry.get(name)
-            if not item.blocks:
-                _done(f"Set {name} covers no basic block of the current analysis; nothing was highlighted.")
-                return
-            _phase(task, f"highlighting set {name}")
-            result = adapter.apply_highlight(
-                bv, registry, name, color, index=index, style=style, lister=adapter.instruction_lister(bv),
-                cancelled=_cancelled(task),
-            )
-            _save_after_highlight(bv, registry)
+            if item.blocks:
+                _phase(task, f"highlighting set {name}")
+                result = adapter.apply_highlight(
+                    bv, registry, name, color, index=index, style=style, lister=adapter.instruction_lister(bv),
+                    cancelled=_cancelled(task),
+                )
+                _save_after_highlight(bv, registry)
+        if result is None:  # the message box is shown without the state lock: other commands need not wait for it
+            _done(f"Set {name} covers no basic block of the current analysis; nothing was highlighted.")
+            return
         restored = f" The previous highlight was removed from {result.restored} blocks." if result.restored else ""
         _done(_highlight_note(result, name) + restored + " Edit > Undo reverts it.")
 
@@ -703,7 +709,9 @@ def comment_coverage_frontier(bv: Any) -> None:
         _phase(task, f"computing the frontier of set {name}")
         entries = adapter.frontier_entries(bv, index, item.blocks, _cancelled(task))
         _phase(task, f"commenting the frontier of set {name}")
-        result = adapter.annotate_frontier(bv, entries, item.name, _cancelled(task))
+        # Under the state lock, like Remove Frontier Comments: two runs must not write the comments at once.
+        with adapter.state_lock(bv):
+            result = adapter.annotate_frontier(bv, entries, item.name, _cancelled(task))
         parts = [f"Commented {result.written} frontier branches of set {name}."]
         if result.removed:
             parts.append(f"Removed {result.removed} frontier comments that were out of date.")

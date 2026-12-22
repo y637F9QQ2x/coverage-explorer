@@ -17,10 +17,11 @@ import math
 import os
 import stat
 import threading
+import time
 import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 import binaryninja as bn
@@ -94,6 +95,7 @@ __all__ = [
     "LoadResult",
     "OperationCancelled",
     "UnanalysedCoverage",
+    "add_new_set",
     "analysis_busy",
     "annotate_frontier",
     "apply_highlight",
@@ -343,8 +345,26 @@ def analysis_busy(bv: Any) -> bool:
     return state in busy
 
 
-def wait_for_analysis(bv: Any) -> None:
-    """Block until the analysis of ``bv`` is idle (call from a background task only)."""
+ANALYSIS_POLL_SECONDS = 0.1  # how often a cancellable wait for the analysis looks at its state
+
+
+def wait_for_analysis(bv: Any, cancelled: Callable[[], bool] | None = None) -> None:
+    """Block until the analysis of ``bv`` is idle (call from a background task only).
+
+    With ``cancelled`` the analysis is started without blocking and its state
+    is polled, so the wait ends with :class:`OperationCancelled` as soon as
+    ``cancelled`` returns true (``update_analysis_and_wait`` cannot be
+    interrupted).  Without it, or when the view cannot start its analysis
+    without waiting, ``update_analysis_and_wait`` is used.
+    """
+    start = getattr(bv, "update_analysis", None)
+    if cancelled is not None and callable(start):
+        start()
+        while analysis_busy(bv):
+            if cancelled():
+                raise OperationCancelled("cancelled while waiting for the analysis")
+            time.sleep(ANALYSIS_POLL_SECONDS)
+        return
     wait = getattr(bv, "update_analysis_and_wait", None)
     if callable(wait):
         wait()
@@ -1493,6 +1513,24 @@ def load_coverage(
     )
 
 
+def add_new_set(
+    registry: CoverageRegistry, item: CoverageSet, index: ViewIndex, mapped_on: ViewIndex | None = None
+) -> CoverageSet:
+    """Add ``item``, a set made from a registry read earlier, to ``registry`` (call with :func:`state_lock` held).
+
+    The set is renamed to the next free name of ``registry`` (another command
+    may have added a set since ``item`` was named).  When ``mapped_on``, the
+    analysis ``item`` was mapped onto, differs from ``index``, a set with
+    coverage ranges is mapped onto ``index`` again.
+    """
+    ensure_room(registry)
+    changes: dict[str, Any] = {"name": registry.next_name()}
+    if item.profile is not None and mapped_on is not None and mapped_on.fingerprint() != index.fingerprint():
+        changes["blocks"] = frozenset(index.covered_by_profile(item.profile))
+        changes["unmapped"] = len(index.outside(item.profile))
+    return registry.add(replace(item, **changes))
+
+
 @dataclass
 class FileOutcome:
     """How one file of a directory load went (``error`` is empty on success)."""
@@ -1592,6 +1630,7 @@ def load_directory(
         raise AdapterError(f"{directory} contains no files")
     if len(paths) > MAX_DIRECTORY_FILES:
         warnings.append(f"only the first {MAX_DIRECTORY_FILES} of {len(paths)} files were read")
+        log_warn(f"{display_path(directory)}: only the first {MAX_DIRECTORY_FILES} of {len(paths)} files were read")
         paths = paths[:MAX_DIRECTORY_FILES]
     target = binary_module(bv)
     if index is None:
