@@ -410,8 +410,8 @@ def load_coverage_file(bv: Any) -> None:
             )
         with adapter.state_lock(bv):
             registry, current = adapter.open_state(bv, _cancelled(task))
-            item = adapter.add_new_set(registry, result.coverage_set, current, mapped_on=index)
-            result.coverage_set = item
+            result = adapter.add_loaded_set(bv, registry, result, current, index, _cancelled(task))
+            item = result.coverage_set
             if auto:
                 _phase(task, f"highlighting set {item.name}")
                 adapter.apply_highlight(

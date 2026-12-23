@@ -11,7 +11,14 @@ from samples import ALL_BLOCKS, VIEW_BASE, view_drcov
 
 from coverage_explorer import bn_adapter as adapter
 from coverage_explorer import plugin
-from coverage_explorer.core.registry import KIND_EXPRESSION, KIND_FILE, MAX_SETS, CoverageRegistry, CoverageSet
+from coverage_explorer.core.registry import (
+    KIND_EXPRESSION,
+    KIND_FILE,
+    MAX_SETS,
+    CoverageRegistry,
+    CoverageSet,
+    make_set,
+)
 
 YES = bn.MessageBoxButtonResult.YesButton
 README = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md")
@@ -198,6 +205,79 @@ def test_add_new_set_maps_a_profile_onto_a_changed_analysis(view, tmp_path):
     moved = adapter.add_new_set(CoverageRegistry(), stale, after, mapped_on=before)
     assert moved.blocks == frozenset(after.covered_by_profile(stale.profile)) == result.coverage_set.blocks
     assert moved.unmapped == len(after.outside(stale.profile))
+
+
+def test_add_new_set_never_reuses_the_uid_of_a_set_removed_meanwhile(view):
+    index = adapter.build_index(view)
+    snapshot = CoverageRegistry()
+    item = make_set(snapshot, {0x401000}, kind=KIND_FILE, source="a")  # stamped with the snapshot's next uid
+    live = CoverageRegistry()
+    operand = live.add(CoverageSet("X", frozenset({0x401010}), KIND_FILE, "x"))
+    assert operand.uid == item.uid  # the live registry gave that uid away while the prompt was open
+    live.add(
+        CoverageSet("E", operand.blocks, KIND_EXPRESSION, "X", expression="X", bindings=(("X", operand.uid),))
+    )
+    live.remove("X")
+    issued = live.next_uid()
+    added = adapter.add_new_set(live, item, index)
+    assert added.uid >= issued and added.uid != operand.uid
+    assert live.missing_operands(live.get("E")) == ["X"]
+    assert live.next_uid() > added.uid
+
+
+def test_add_loaded_set_reports_the_analysis_the_set_was_mapped_onto(view, tmp_path):
+    path = tmp_path / "a.drcov"
+    path.write_bytes(view_drcov([(0x1010, 4), (0x4000, 4)]))
+    before = adapter.build_index(view)
+    view.add_function(0x404000, None, [(0x404000, 0x404004, [])])
+    after = adapter.build_index(view)
+    old = adapter.load_coverage(view, str(path), CoverageRegistry(), index=before)
+    assert len(old.outside) == 1 and any("outside analysed code" in warning for warning in old.warnings)
+    old.warnings.append("later warning")
+    new = adapter.add_loaded_set(view, CoverageRegistry(), old, after, before)
+    assert new.coverage_set.blocks == frozenset({0x401010, 0x404000}) and new.coverage_set.unmapped == 0
+    assert new.outside == [] and new.total_blocks == after.block_count == before.block_count + 1
+    assert not any("outside analysed code" in warning for warning in new.warnings)
+    assert new.warnings[-1] == "later warning"
+    assert [row.address for row in new.rows] == [row.address for row in after.function_rows(frozenset())]
+    assert 0x404000 in {row.address for row in new.rows} and 0x404000 not in {row.address for row in old.rows}
+    # The other way round: a set mapped with every range inside code is added after that code went away.
+    inside = adapter.load_coverage(view, str(path), CoverageRegistry(), index=after)
+    assert inside.outside == [] and not any("outside analysed code" in warning for warning in inside.warnings)
+    back = adapter.add_loaded_set(view, CoverageRegistry(), inside, before, after)
+    assert [start for start, _, _ in back.outside] == [0x404000] and back.total_blocks == before.block_count
+    assert any("1 covered ranges lie outside analysed code" in warning for warning in back.warnings)
+    # Same analysis: only the set changes (renamed and given a fresh uid), the report fields stay.
+    registry = CoverageRegistry()
+    registry.add(CoverageSet("A", frozenset(), KIND_EXPRESSION, "x"))
+    kept = adapter.add_loaded_set(view, registry, old, before, before)
+    assert kept.coverage_set.name == "B" and kept.outside == old.outside and kept.rows == old.rows
+    assert kept.warnings == old.warnings and kept.total_blocks == old.total_blocks
+
+
+def test_the_load_report_describes_the_set_remapped_after_the_prompt(view, tmp_path, monkeypatch):
+    original = bn.get_choice_input
+    path = tmp_path / "other.drcov"
+    path.write_bytes(
+        view_drcov([(0x1010, 4), (0x4000, 4)], name="other.exe").replace(b"0x0000000000410000", b"0x0000000000420000")
+    )
+
+    def choice(prompt, title, choices):
+        # The analysis finds a function at the second covered range while the dialog is open.
+        view.add_function(0x404000, None, [(0x404000, 0x404004, [])])
+        return original(prompt, title, choices)
+
+    monkeypatch.setattr(bn, "get_choice_input", choice)
+    bn.queue_answers("get_open_filename_input", str(path))
+    bn.queue_answers("get_choice_input", 0)
+    run("Load Coverage File...", view)
+    assert sets(view) == {"A": frozenset({0x401010, 0x404000})}
+    total = adapter.build_index(view).block_count
+    text = bn.reports[-1]["contents"]
+    assert "Coverage ranges outside analysed code | 0" in text
+    assert f"2 of {total} " in text
+    assert "covered ranges lie outside analysed code" not in text
+    assert "## Coverage outside analysed code (0)" in text and "sub\\_404000" in text
 
 
 # ------------------------------------------------------------ the cancellable analysis wait

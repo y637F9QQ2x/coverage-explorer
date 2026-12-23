@@ -95,6 +95,7 @@ __all__ = [
     "LoadResult",
     "OperationCancelled",
     "UnanalysedCoverage",
+    "add_loaded_set",
     "add_new_set",
     "analysis_busy",
     "annotate_frontier",
@@ -1518,17 +1519,61 @@ def add_new_set(
 ) -> CoverageSet:
     """Add ``item``, a set made from a registry read earlier, to ``registry`` (call with :func:`state_lock` held).
 
-    The set is renamed to the next free name of ``registry`` (another command
-    may have added a set since ``item`` was named).  When ``mapped_on``, the
-    analysis ``item`` was mapped onto, differs from ``index``, a set with
-    coverage ranges is mapped onto ``index`` again.
+    The set is renamed to the next free name of ``registry`` and gets a uid
+    from ``registry`` (another command may have added, or added and removed,
+    a set since ``item`` was named; a removed set's uid must never be reused,
+    or expressions bound to the removed set would resolve to this one).
+    When ``mapped_on``, the analysis ``item`` was mapped onto, differs from
+    ``index``, a set with coverage ranges is mapped onto ``index`` again.
     """
     ensure_room(registry)
-    changes: dict[str, Any] = {"name": registry.next_name()}
-    if item.profile is not None and mapped_on is not None and mapped_on.fingerprint() != index.fingerprint():
+    changes: dict[str, Any] = {"name": registry.next_name(), "uid": 0}
+    if _remapped(item, index, mapped_on):
         changes["blocks"] = frozenset(index.covered_by_profile(item.profile))
         changes["unmapped"] = len(index.outside(item.profile))
     return registry.add(replace(item, **changes))
+
+
+def _remapped(item: CoverageSet, index: ViewIndex, mapped_on: ViewIndex | None) -> bool:
+    """Whether :func:`add_new_set` maps ``item`` onto ``index`` again (the analysis changed since it was mapped)."""
+    return item.profile is not None and mapped_on is not None and mapped_on.fingerprint() != index.fingerprint()
+
+
+def add_loaded_set(
+    bv: Any,
+    registry: CoverageRegistry,
+    result: LoadResult,
+    index: ViewIndex,
+    mapped_on: ViewIndex | None,
+    cancelled: Callable[[], bool] | None = None,
+) -> LoadResult:
+    """Add the set of ``result`` with :func:`add_new_set` and return ``result`` for the set as added.
+
+    When the set was mapped onto ``index`` again, the coverage outside
+    analysed code, the block total, the function rows and the warning about
+    coverage outside analysed code are taken from ``index`` too, so the
+    report describes the stored set.  Call with :func:`state_lock` held.
+    """
+    item = add_new_set(registry, result.coverage_set, index, mapped_on)
+    if not _remapped(result.coverage_set, index, mapped_on):
+        return replace(result, coverage_set=item)
+    profile = item.profile
+    outside = outside_ranges(bv, index, profile, cancelled)
+    slid = result.slide is not None
+    stale = _outside_warning(len(result.outside), result.records, slid)
+    fresh = _outside_warning(len(outside), result.records, slid)
+    warnings: list[str] = []
+    for warning in result.warnings:
+        if warning in stale:
+            warnings += fresh
+            fresh = []
+        else:
+            warnings.append(warning)
+    warnings += fresh
+    rows = index.function_rows(item.blocks, profile=profile, instructions=instruction_lister(bv), cancelled=cancelled)
+    return replace(
+        result, coverage_set=item, outside=outside, total_blocks=index.block_count, rows=rows, warnings=warnings
+    )
 
 
 @dataclass
