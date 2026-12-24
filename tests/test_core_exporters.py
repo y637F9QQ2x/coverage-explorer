@@ -148,8 +148,8 @@ def test_json_structure_and_determinism():
 
 
 def test_json_keeps_unicode_and_control_characters_safe():
-    text = to_json([row(1, "名前\x00\u2028", 1, 1)])
-    assert json.loads(text)["functions"][0]["name"] == "名前\x00\u2028"
+    text = to_json([row(1, "\u540d\u524d\x00\u2028", 1, 1)])
+    assert json.loads(text)["functions"][0]["name"] == "\u540d\u524d\x00\u2028"
     assert "\x00" not in text
 
 

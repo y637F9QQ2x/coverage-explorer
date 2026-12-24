@@ -200,7 +200,7 @@ def _depth(value: object) -> int:
     return 0
 
 
-_TRICKY_TEXT = ["[", "]", "{", "}", '"', "\\", '\\"', '"\\', "\\\\", "\\n", "é", " ", "x", " ", ",", ":"]
+_TRICKY_TEXT = ["[", "]", "{", "}", '"', "\\", '\\"', '"\\', "\\\\", "\\n", "é", "\u2028", "x", " ", ",", ":"]
 
 
 def _random_json(rng: random.Random, depth: int = 0) -> object:

@@ -132,7 +132,7 @@ def test_load_can_be_cancelled_in_the_background(view, tmp_path):
 
 
 def test_non_latin1_names_are_sanitised_for_choice_dialogs(view, tmp_path):
-    load(view, tmp_path, "カバレッジ.drcov", [(0x1000, 4)])
+    load(view, tmp_path, "\u30ab\u30d0\u30ec\u30c3\u30b8.drcov", [(0x1000, 4)])
     bn.queue_answers("get_choice_input", 0)
     run("Highlight Coverage Set...", view)
     _, (_, _, choices) = [call for call in bn.interaction_calls if call[0] == "get_choice_input"][-1]

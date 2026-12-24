@@ -1122,7 +1122,7 @@ def test_read_file_turns_a_path_the_system_cannot_take_into_an_adapter_error(tmp
         message = str(caught.value)
         message.encode("utf-8")
         assert message.startswith("cannot read ")
-        assert ("nul" in message and "name.drcov" in message) or "gone�.drcov" in message
+        assert ("nul" in message and "name.drcov" in message) or "gone\ufffd.drcov" in message
     big = tmp_path / "big.bin"
     big.write_bytes(b"x" * 10)
     with pytest.raises(LimitError):
