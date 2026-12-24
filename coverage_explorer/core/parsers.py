@@ -27,9 +27,9 @@ address list
     ``;`` start a comment that runs to the end of the line.  WinDbg's
     ``00007ff6`12345678`` spelling and a trailing ``:`` (``401000:`` as
     objdump prints it) are accepted.  A file in which *every* line that holds
-    coverage is ``address, size`` - two numbers separated by a comma, the
+    coverage is ``address, size`` (two numbers separated by a comma, the
     second at most :data:`MAX_LISTED_SIZE` and written with fewer digits than
-    the address - is a list of sized records; the size is decimal unless
+    the address) is a list of sized records; the size is decimal unless
     written with ``0x``.  In every other file each number is an address, so
     a list of plain addresses is never misread as sizes.
 

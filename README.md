@@ -7,7 +7,7 @@ uncovered code lies behind it.
 
 ## Installation
 
-Install it through the Extension Manager (**Plugins > Manage Extensions**), or clone this repository into
+Install it through the Extension Manager (Plugins > Manage Extensions), or clone this repository into
 Binary Ninja's user plugins folder.
 
 ## Quick start
@@ -21,19 +21,18 @@ Binary Ninja's user plugins folder.
    This writes `drcov.target.exe.<pid>.<n>.proc.log`. Lighthouse's Frida script (`frida-drcov.py`), QEMU's
    drcov plugin and any tool that writes `module+offset` lines or plain addresses work too.
 2. Open `target.exe` in Binary Ninja and let the analysis finish.
-3. **Plugins > Coverage Explorer > Load Coverage File...** and pick the log. The covered blocks are highlighted
+3. Run Plugins > Coverage Explorer > Load Coverage File... and pick the log. The covered blocks are highlighted
    and a summary opens, with the touched functions first. Addresses in reports are links: click one to go there.
-4. Load a second run as set B, then **Combine Coverage Sets...** with `B - A`: the result is the code that only
+4. Load a second run as set B, then run Combine Coverage Sets... with `B - A`. The result is the code that only
    input B reached.
-5. **Show Coverage Frontier...** lists the branches where execution could have gone further; **Comment Coverage
-   Frontier...** marks them in the disassembly.
+5. Show Coverage Frontier... lists the branches where execution could have gone further, and Comment Coverage
+   Frontier... marks them in the disassembly.
 
-For a fuzzing corpus, **Load Coverage Directory...** reads every file of a directory into one combined set (its hit
-count per block is the number of files that reached the block) or into one set per file.
+For a fuzzing corpus, Load Coverage Directory... reads every file of a directory into one combined set or into one
+set per file.
 
-The commands that work on the current address or function are in the right-click menu under
-**Plugins > Coverage Explorer** (**Show Coverage at Address**, **Show Function Coverage**); every command is also in
-the command palette.
+Show Coverage at Address and Show Function Coverage work on the current address or function and are in the
+right-click menu under Plugins > Coverage Explorer. Every command is also in the command palette.
 
 ## Coverage formats
 
@@ -52,7 +51,7 @@ The format is detected from the file contents.
     with this warning too.
 - **module+offset**: Lighthouse's text format, one `module+hex_offset` record per line (`target.exe+1c20`).
   Lines starting with `#` or `;` are comments. The module may be a name or a path.
-- **address list**: absolute hexadecimal addresses (`0x401000`, `401000`, WinDbg's `00007ff6`12345678` or
+- **address list**: absolute hexadecimal addresses (`0x401000`, `401000`, WinDbg's ``00007ff6`12345678`` or
   objdump's `401000:`) separated by whitespace or commas. `#` and `;` start a comment. Every number is an
   address (`401000 401009` and `401000,401009` are two addresses) except in a file in which *every* line that
   holds an address is an `address, size` pair: two numbers separated by a comma, the size at most 65535 (0xFFFF)
@@ -70,9 +69,9 @@ Modules in a drcov or module+offset file are matched to the open binary in this 
    binary's is the same build, whatever its name;
 2. by file name, ignoring case and directories (`C:\build\Target.EXE` matches `target.exe`); inside a Binary
    Ninja project the project file's name is used;
-3. by file name without the extension, only when no other module matched the binary by name and the extensions
-   are compatible (`target.exe` matches `target`, `libfoo.so.1` matches `libfoo.so`, but `chrome.dll` never
-   matches `chrome.exe`);
+3. by the file name minus its extension, if no other module matched the binary by name and the extensions are
+   compatible (`target.exe` matches `target` and `libfoo.so.1` matches `libfoo.so`; `chrome.dll` does not match
+   `chrome.exe`);
 4. by size, when exactly one coverage module and the binary have that size (rounded to whole pages).
 
 The binary's size is its `SizeOfImage` for PE files, otherwise the extent of its segments without the synthetic
@@ -84,8 +83,8 @@ the binary.
 Offsets are rebased onto the image base of the view. A basic block counts as covered when any recorded range
 overlaps it; records without a size (module+offset, address lists) mark the block that contains their address.
 
-**Address lists recorded under ASLR.** When most addresses of an address list lie outside the analysed code,
-Coverage Explorer looks for the page-aligned shift that puts them inside it (for example a PIE traced at
+An address list recorded under ASLR can miss the analysed code. When most addresses of an address list lie
+outside it, Coverage Explorer looks for the page-aligned shift that puts them inside it (for example a PIE traced at
 `0x555555554000` or a DLL at a random base) and applies it, with a note in the summary. When no shift fits, it
 asks for the base address the module had while it was traced.
 
@@ -94,21 +93,21 @@ the analysis is still running when you load a file, Coverage Explorer offers to 
 
 ## Commands
 
-All commands are under **Plugins > Coverage Explorer**. Every command that changes something says what it did.
+All commands are under Plugins > Coverage Explorer. Every command that changes something says what it did.
 
 | Command | What it does |
 |---|---|
 | Load Coverage File... | Parse a coverage file in the background and store it as the next coverage set (A, B, C, ... then AA, AB, ...; a name is never reused). Shows a summary: warnings, touched functions first, and coverage that lies outside analysed code. Loading a file that is already loaded asks first. |
 | Load Coverage Directory... | Load every file of a directory as one combined set (hit count = number of files that reached a block) or one set per file, with a per-file table of results and failures. |
 | Combine Coverage Sets... | Evaluate an expression over the sets and store the result as a new set. The prompt lists the sets. |
-| Rename Coverage Set... | Give a set a meaningful name. Expression sets keep working: they refer to sets, not names. |
+| Rename Coverage Set... | Give a set a new name. Expression sets keep working: they refer to sets, not names. |
 | Highlight Coverage Set... | Highlight the blocks of a set, replacing the previous Coverage Explorer highlight. In a block of which only some instructions ran, those instructions are highlighted instead of the block. |
-| Clear Highlight | Remove the Coverage Explorer highlight and restore the colours the blocks had before. Blocks you recoloured since are left alone. |
+| Clear Highlight | Remove the Coverage Explorer highlight and restore the colors the blocks had before. Blocks you recolored since are left alone. |
 | Show Coverage Report... | Per-function blocks, instructions, bytes and hits, touched functions first, with links. |
 | Show Coverage Frontier... | Covered blocks with uncovered successors, most uncovered code behind them first, and covered blocks that end in a branch Binary Ninja could not resolve. |
 | Comment Coverage Frontier... | Comment the branch (the last instruction) of each frontier block with `[coverage frontier: A] ...`. Outdated frontier comments are removed; other comments are never overwritten. |
 | Remove Frontier Comments | Delete every comment that Comment Coverage Frontier wrote. |
-| Create Functions at Unanalysed Coverage... | Create a function at the start of each covered range that lies in executable code Binary Ninja has not analysed (undiscovered functions), then map the sets again. Ranges in a gap between the blocks of one existing function (typically cases of a jump table whose indirect branch Binary Ninja did not resolve) get no function (it would split the existing one); a report lists them with their function so that the branch can be fixed instead. |
+| Create Functions at Unanalysed Coverage... | Create a function at the start of each covered range that lies in executable code Binary Ninja has not analysed (undiscovered functions), then map the sets again. A range between the blocks of one existing function gets no function, because one there would split the existing function; the report lists such ranges with their function (see Troubleshooting). |
 | Export Coverage Report... | Save the per-function report as CSV, JSON or Markdown. |
 | Export Coverage Frontier... | Save the frontier as CSV, JSON or Markdown. |
 | Export Coverage Set... | Save a set as a drcov, module+offset or address-list file. File sets keep the recorded byte ranges, so loading the export gives the same set; records that cannot be written are counted with the reason. |
@@ -117,9 +116,10 @@ All commands are under **Plugins > Coverage Explorer**. Every command that chang
 | Show Coverage at Address | (right-click an address) Whether each set covers the block there, and whether that exact instruction ran. |
 | Show Function Coverage | (right-click a function) The function's block, instruction and byte coverage in every set. |
 
-Highlights, frontier comments and created functions are applied in one undo step each, so **Edit > Undo** reverts
-them. Highlights are shown in the disassembly views (graph and linear); IL views do not show basic-block
-highlights.
+Highlights, frontier comments and created functions are applied in one undo step each, so Edit > Undo reverts
+them. Before Coverage Explorer reports or clears its highlight, it checks its record of what it highlighted
+against the current colors, so an undone highlight is not reported or cleared again. Highlights are shown in
+the disassembly views (graph and linear); IL views do not show basic-block highlights.
 
 ## Set expressions
 
@@ -148,7 +148,7 @@ Useful expressions:
 
 ## Settings
 
-The settings are in the **Coverage Explorer** group of Binary Ninja's settings.
+The settings are in the Coverage Explorer group of Binary Ninja's settings.
 
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
@@ -173,16 +173,18 @@ The settings are in the **Coverage Explorer** group of Binary Ninja's settings.
 
 ## Troubleshooting
 
-- **"none of the ... coverage records falls inside an analysed basic block"**: the coverage belongs to another
-  module or build, or (address lists) was recorded at another base address and no fitting shift was found. Check
-  the module table of the file and enter the runtime base address when asked.
-- **The module was not matched**: the summary or the module dialog says why (another PE timestamp, or a size that
-  differs by more than 64 KiB). Pick the module by hand if you are sure it is the same build.
-- **Coverage outside analysed code**: the summary lists executed ranges that are not in any basic block. That is
-  often code Binary Ninja has not found; **Create Functions at Unanalysed Coverage...** adds functions there.
-  Ranges between the blocks of one function are usually cases of an unresolved jump table: make Binary Ninja
-  follow that branch (give the jump table a correct type, or add the targets with
-  `Function.set_user_indirect_branches`) and the coverage is mapped onto the new blocks.
+A load that fails with "none of the ... coverage records falls inside an analysed basic block" means the coverage
+belongs to another module or build, or (for an address list) was recorded at another base address and no fitting
+shift was found. Check the module table of the file and enter the runtime base address when asked.
+
+When the module was not matched, the summary or the module dialog says why (another PE timestamp, or a size that
+differs by more than 64 KiB). Pick the module by hand if you are sure it is the same build.
+
+The summary also lists executed ranges that are not in any basic block. That is often code Binary Ninja has not
+found, and Create Functions at Unanalysed Coverage... adds functions there. Ranges between the blocks of one
+function are usually cases of a jump table whose indirect branch Binary Ninja did not resolve. Make Binary Ninja
+follow that branch (give the jump table a correct type, or add the targets with
+`Function.set_user_indirect_branches`) and the coverage is mapped onto the new blocks.
 
 ## Storage
 
@@ -190,7 +192,7 @@ Coverage sets are stored in the view's metadata (key `coverage_explorer.state`),
 database. File sets keep their recorded byte ranges and expression sets their expression, so both are mapped
 again onto the current analysis whenever a command uses them: blocks found by a later analysis are added, and
 blocks that were split are counted correctly. Addresses are stored with the image base they belong to; after
-**File > Rebase** (or opening the database at another base) they are moved accordingly. If the stored state
+File > Rebase (or opening the database at another base) they are moved accordingly. If the stored state
 cannot be read, it is copied to `coverage_explorer.state.corrupt`, an error is logged and Coverage Explorer starts
 with no sets. State written by a newer version of Coverage Explorer is not touched: the commands stop with an error
 that asks for the plugin to be updated. Stored metadata that Binary Ninja cannot return at all is not touched
@@ -202,10 +204,10 @@ keeps what it read, per view, and watches the view for changes. It reads the ana
 Ninja reports a change to a function or a function name, or after a rebase. In the UI what was read is kept from
 one command to the next until the file is closed (Coverage Explorer holds the view until then, and lets go of it
 when Binary Ninja reports the close). Headless, it is kept while the view object first passed in is alive.
-**Show Coverage at Address** and **Show Function Coverage**
-do not read the whole analysis: they read the function in question and, as far as `TOUCHED(...)` sets need, the
-functions that share blocks with it, which gives the same answer; only when that would be more than 512 functions
-is the whole analysis read.
+
+Show Coverage at Address and Show Function Coverage do not read the whole analysis. They read the function in
+question and, as far as `TOUCHED(...)` sets need, the functions that share blocks with it, which gives the same
+answer. Only when that would be more than 512 functions is the whole analysis read.
 
 ## Limitations
 
@@ -217,8 +219,6 @@ is the whole analysis read.
 - Create Functions at Unanalysed Coverage... creates at most 10000 functions per run; the report states how many
   addresses were not tried.
 - An expression set whose operand was removed keeps its blocks but is no longer recomputed after reanalysis.
-- Undo reverts highlights and comments; the record of what Coverage Explorer highlighted is checked against the
-  actual colors before it is used, so an undone highlight is not reported or cleared again.
 
 ## Development
 
