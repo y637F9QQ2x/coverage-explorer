@@ -195,7 +195,7 @@ class AdapterError(CoverageExplorerError):
     """The view or the file system does not allow the requested operation."""
 
 
-# ----------------------------------------------------------------- logging
+# Logging
 
 
 def log_info(message: str) -> None:
@@ -222,7 +222,7 @@ def show_report(bv: Any, title: str, markdown: str) -> None:
     bn.show_markdown_report(title, markdown, markdown)
 
 
-# ------------------------------------------------------------------- views
+# Views
 
 
 def highlight_color(name: str) -> Any:
@@ -422,7 +422,7 @@ def build_index(bv: Any, cancelled: Callable[[], bool] | None = None) -> ViewInd
     return index
 
 
-# ------------------------------------------------------------- index cache
+# Index cache
 
 
 def _watched_notifications() -> Any:
@@ -760,7 +760,7 @@ def instruction_lister(bv: Any) -> InstructionLister:
     return instructions
 
 
-# -------------------------------------------------------------------- files
+# Files
 
 
 _READ_CHUNK = 1 << 20
@@ -951,7 +951,7 @@ def list_directory(directory: str) -> list[str]:
     return paths
 
 
-# ------------------------------------------------------------ persistence
+# Persistence
 
 
 def _session_id(bv: Any) -> int:
@@ -1205,7 +1205,7 @@ def query_state(
     return registry, mapped
 
 
-# --------------------------------------------------------------- loading
+# Loading
 
 
 @dataclass
@@ -1769,7 +1769,7 @@ def load_directory(
     return DirectoryResult(directory, sets, outcomes, combine, index.block_count, rows, outside, warnings)
 
 
-# -------------------------------------------------------------- highlights
+# Highlights
 
 
 @contextlib.contextmanager
@@ -2122,7 +2122,7 @@ def apply_highlight(
     return HighlightResult(len(full), len(painted_instructions), restored)
 
 
-# -------------------------------------------------------- frontier comments
+# Frontier comments
 
 
 @dataclass
@@ -2227,7 +2227,7 @@ def remove_frontier_comments(bv: Any, cancelled: Callable[[], bool] | None = Non
     return len(comments)
 
 
-# ------------------------------------------------------- creating functions
+# Creating functions
 
 
 def is_executable(bv: Any, address: int) -> bool:
@@ -2321,7 +2321,7 @@ def create_functions(
     return created, skipped
 
 
-# ----------------------------------------------------------------- exports
+# Exports
 
 
 @dataclass
@@ -2453,7 +2453,7 @@ def export_set(
     return ExportResult(data, len(blocks), skipped)
 
 
-# ------------------------------------------------------------------ queries
+# Queries
 
 
 @dataclass
@@ -2541,7 +2541,7 @@ def function_coverage(
     return result
 
 
-# ---------------------------------------------------------------- rendering
+# Rendering
 
 
 def describe_set(item: CoverageSet | dict[str, Any]) -> str:

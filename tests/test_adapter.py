@@ -39,7 +39,7 @@ def colors(view) -> dict[int, object]:
     return {block.start: block.highlight.color for block in view.all_blocks() if block.highlight.color != NONE}
 
 
-# ------------------------------------------------------------------- views
+# Views
 
 
 def test_highlight_color_names():
@@ -105,7 +105,7 @@ def test_build_index(view):
         adapter.build_index(view, cancelled=lambda: True)
 
 
-# ------------------------------------------------------------------- files
+# Files
 
 
 def test_read_file(tmp_path):
@@ -143,7 +143,7 @@ def test_write_file_is_atomic(tmp_path, monkeypatch):
         adapter.write_file(str(tmp_path / "no" / "such" / "dir.txt"), b"x")
 
 
-# ------------------------------------------------------------- persistence
+# Persistence
 
 
 def test_state_lock_is_per_session(view):
@@ -280,7 +280,7 @@ def test_other_state_metadata_failures_propagate_and_keep_the_sets(view, monkeyp
     assert adapter.load_registry(view).mapping() == {"A": frozenset({0x401000})}
 
 
-# ---------------------------------------------------------- decoded state cache
+# Decoded state cache
 
 
 @pytest.fixture
@@ -369,7 +369,7 @@ def test_a_refused_or_corrupt_state_is_never_cached(view, parses):
     assert view.file.session_id not in adapter._REGISTRY_CACHE and len(parses) == 3
 
 
-# ------------------------------------------------------------- set summaries
+# Set summaries
 
 
 def test_an_oversized_summary_is_ignored_without_reading_the_state(view, monkeypatch):
@@ -411,7 +411,7 @@ def test_set_count_tolerates_bad_values(view):
     assert adapter.set_count(view) == 0
 
 
-# ----------------------------------------------------------------- loading
+# Loading
 
 
 def test_load_drcov_matched_by_name(view, tmp_path):
@@ -511,7 +511,7 @@ def test_load_size_mismatch_is_reported(view, tmp_path):
     assert "## Warnings" in adapter.describe_load(result)
 
 
-# -------------------------------------------------------------- highlights
+# Highlights
 
 
 def test_apply_and_clear_highlight(view):
@@ -578,7 +578,7 @@ def test_undo_group_variants():
         pass
 
 
-# --------------------------------------------------------------- frontier
+# Frontier
 
 
 def test_annotate_frontier(view):
@@ -596,7 +596,7 @@ def test_annotate_frontier(view):
     assert view.transactions == ["commit"]
 
 
-# ----------------------------------------------------------------- exports
+# Exports
 
 
 def test_export_set_in_every_format(view):
@@ -640,7 +640,7 @@ def test_export_edge_cases():
         adapter.export_set(view, item, index, FORMAT_DRCOV)
 
 
-# ----------------------------------------------------------------- queries
+# Queries
 
 
 def test_coverage_at_and_function_coverage(view):

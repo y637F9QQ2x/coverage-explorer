@@ -136,7 +136,7 @@ NO_SETS = "No coverage sets are loaded. Use 'Load Coverage File...' or 'Load Cov
 _REGISTERED = False
 
 
-# ------------------------------------------------------------------ helpers
+# Helpers
 
 
 def _message(text: str, *, error: bool = False) -> None:
@@ -364,7 +364,7 @@ def _skipped_note(result: adapter.ExportResult) -> str:
     return f"\n\n{result.skipped_total} records were left out: {reasons}."
 
 
-# ------------------------------------------------------------------ commands
+# Commands
 
 
 def load_coverage_file(bv: Any) -> None:

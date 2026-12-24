@@ -159,7 +159,7 @@ def test_split_range():
             split_range(*args)
 
 
-# -------------------------------------------- stem safety, size slack, PE identity
+# Stem safety, size slack, PE identity
 
 
 def test_an_exact_name_match_stops_stem_matching_for_that_binary():

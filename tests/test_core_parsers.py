@@ -57,7 +57,7 @@ def drcov(table: str, entries: bytes = b"BB Table: 0 bbs\n", version: int = 2) -
     return dr_header(version).encode() + table.encode() + entries
 
 
-# ------------------------------------------------------- known-answer drcov
+# Known-answer drcov
 
 
 def test_dynamorio_windows_log():
@@ -207,7 +207,7 @@ def test_unknown_columns_are_ignored_with_a_warning():
     assert any("(custom fields)" in warning for warning in data.warnings)
 
 
-# -------------------------------------------------------- structural errors
+# Structural errors
 
 
 def _table(count: int = 1, line: str = "0, 0x1000, 0x2000, 0x0, /a\n") -> str:
@@ -296,7 +296,7 @@ def test_parse_limits_validation():
             ParseLimits(**kwargs)
 
 
-# ---------------------------------------------------- basic block tables
+# Basic block tables
 
 
 def test_truncated_binary_table_is_partial_when_lenient():
@@ -391,7 +391,7 @@ def test_many_warnings_are_capped():
     assert len(parsed.warnings) == 2 and parsed.warnings[-1] == "3 further warnings were omitted"
 
 
-# ------------------------------------------------------------ drcov writer
+# drcov writer
 
 
 def _model() -> CoverageData:
@@ -500,7 +500,7 @@ def test_writer_rejects_unrepresentable_values():
         write_drcov(CoverageData([Module(0, "a", MAX_U64, 1, "/a")], []))
 
 
-# ------------------------------------------------------------ module+offset
+# module+offset
 
 
 def test_module_offset_known_answer():
@@ -577,7 +577,7 @@ def test_module_offset_writer_uses_names_and_validates_them():
         write_module_offset_text(CoverageData([Module(0, "a", 0, 0)], [Block(0, -1, 0)]))
 
 
-# ------------------------------------------------------------- address list
+# Address list
 
 
 def test_address_list_known_answer():
@@ -667,7 +667,7 @@ def test_address_list_round_trip():
         write_address_list(CoverageData([Module(0, "a", MAX_U64, 1)], [Block(0, 1, 0)]))
 
 
-# ------------------------------------------------------- detection, decoding
+# Detection, decoding
 
 
 @pytest.mark.parametrize(
@@ -814,7 +814,7 @@ def test_parse_coverage_dispatches_on_the_detected_format():
         parse_coverage(b"not coverage")
 
 
-# ------------------------------------------------ address-list spellings
+# Address-list spellings
 
 
 def test_address_list_accepts_windbg_and_objdump_spellings():

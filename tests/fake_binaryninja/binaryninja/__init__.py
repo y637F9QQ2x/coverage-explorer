@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator
 
 FAKE = True
 
-# ----------------------------------------------------------------- enums
+# Enums
 # Member names and numbers of the public Binary Ninja Python API enumerations the plugin uses (an interface
 # the plugin must match, not code); test_api_conformance.py checks them against an installed Binary Ninja.
 
@@ -177,7 +177,7 @@ class LogLevel(enum.IntEnum):
     AlertLog = 4
 
 
-# -------------------------------------------------------------- highlight
+# Highlight
 
 
 class HighlightColor:
@@ -235,7 +235,7 @@ def _as_highlight(color: Any) -> HighlightColor:
     raise ValueError("Specified color is not one of HighlightStandardColor, HighlightColor")
 
 
-# ---------------------------------------------------------------- logging
+# Logging
 
 logs: list[tuple[str, str]] = []
 
@@ -268,7 +268,7 @@ def find_logs(level: str) -> list[str]:
     return [text for kind, text in logs if kind == level]
 
 
-# ------------------------------------------------------------ main thread
+# Main thread
 
 _ui_enabled = True
 
@@ -294,7 +294,7 @@ def is_main_thread() -> bool:
     return True
 
 
-# ---------------------------------------------------------- PluginCommand
+# PluginCommand
 
 
 class PluginCommand:
@@ -352,7 +352,7 @@ class PluginCommand:
         cls.registered.clear()
 
 
-# --------------------------------------------------------------- Settings
+# Settings
 
 
 class Settings:
@@ -457,7 +457,7 @@ class Settings:
         cls.values.clear()
 
 
-# ------------------------------------------------------- background tasks
+# Background tasks
 
 
 class BackgroundTask:
@@ -529,7 +529,7 @@ class BackgroundTaskThread(BackgroundTask):
         pass
 
 
-# ------------------------------------------------------------ interaction
+# Interaction
 
 _answers: dict[str, list[Any]] = {}
 interaction_calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -612,7 +612,7 @@ def show_plain_text_report(title: str, contents: str) -> None:
     reports.append({"kind": "text", "title": title, "contents": contents, "plaintext": contents})
 
 
-# ----------------------------------------------------------------- symbols
+# Symbols
 
 
 class Symbol:
@@ -640,7 +640,7 @@ class Symbol:
         return f"<{self.type.name}: {self.full_name!r} @ {self.address:#x}>"
 
 
-# ------------------------------------------------------------------- files
+# Files
 
 _session_ids = itertools.count(1)
 
@@ -688,7 +688,7 @@ class FakeSection:
         self.end = start + length
 
 
-# ------------------------------------------------------------- code model
+# Code model
 
 
 class FakeBasicBlockEdge:
@@ -840,7 +840,7 @@ class FakeFunction:
         return f"<func: {self.name}@{self._start:#x}>"
 
 
-# ------------------------------------------------------------- BinaryView
+# BinaryView
 
 _METADATA_TYPES = (str, int, float, bool, bytes, list, tuple, dict)
 
@@ -1215,7 +1215,7 @@ BasicBlockEdge = FakeBasicBlockEdge
 Function = FakeFunction
 
 
-# ------------------------------------------------------------------ reset
+# Reset
 
 
 def reset() -> None:

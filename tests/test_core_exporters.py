@@ -224,7 +224,7 @@ def test_frontier_markdown():
     assert "No covered block has an uncovered successor." in frontier_to_markdown([])
 
 
-# ------------------------------------------------------ detail, ordering, links
+# Detail, ordering, links
 
 
 def detailed(address: int, name: str, total: int, covered: int, **detail) -> FunctionRow:

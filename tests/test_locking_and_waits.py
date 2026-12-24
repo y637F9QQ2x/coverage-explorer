@@ -64,7 +64,7 @@ def other_module_file(tmp_path) -> str:
     return str(path)
 
 
-# ------------------------------------------------------------ prompts without the lock
+# Prompts without the lock
 
 
 def test_the_module_prompt_is_asked_without_the_state_lock(view, tmp_path, monkeypatch):
@@ -171,7 +171,7 @@ def test_frontier_comments_are_written_under_the_state_lock(view, tmp_path, monk
     assert free == [False] and view.get_comment_at(0x40100C).startswith("[coverage frontier: A]")
 
 
-# ------------------------------------------------------------ adding a set made outside the lock
+# Adding a set made outside the lock
 
 
 def test_add_new_set_renames_and_remaps(view):
@@ -280,7 +280,7 @@ def test_the_load_report_describes_the_set_remapped_after_the_prompt(view, tmp_p
     assert "## Coverage outside analysed code (0)" in text and "sub\\_404000" in text
 
 
-# ------------------------------------------------------------ the cancellable analysis wait
+# The cancellable analysis wait
 
 
 def test_wait_for_analysis_polls_and_can_be_cancelled(view, monkeypatch):
@@ -336,7 +336,7 @@ def test_loading_can_be_cancelled_while_waiting_for_the_analysis(view, tmp_path,
     assert any("cancelled while waiting for the analysis" in text for text in bn.find_logs("info"))
 
 
-# ------------------------------------------------------------ the directory cap
+# The directory cap
 
 
 def test_the_directory_cap_is_logged(view, tmp_path, monkeypatch):

@@ -79,7 +79,7 @@ def mapped_registry(view, *items: CoverageSet) -> CoverageRegistry:
     return registry
 
 
-# ------------------------------------------------------------ module identity
+# Module identity
 
 
 def test_binary_module_reads_the_pe_identity_from_the_raw_view(tmp_path):
@@ -199,7 +199,7 @@ def test_instruction_lister(view, monkeypatch):
     assert adapter.instruction_lister(view)(0x403000, 0x403020) == []
 
 
-# ------------------------------------------------------------------- files
+# Files
 
 
 def test_written_files_keep_or_get_the_usual_permissions(tmp_path, monkeypatch):
@@ -306,7 +306,7 @@ def test_list_directory_skips_files_it_cannot_inspect(tmp_path, monkeypatch):
     assert adapter.list_directory(str(tmp_path)) == []
 
 
-# ------------------------------------------------------------- persistence
+# Persistence
 
 
 def test_rebasing_the_view_moves_the_stored_sets(view):
@@ -374,7 +374,7 @@ def test_corrupt_state_resets_the_small_keys(view):
     assert view.query_metadata(adapter.SUMMARY_KEY) == "[]" and adapter.highlighted_set(view) == ""
 
 
-# ----------------------------------------------------------------- loading
+# Loading
 
 
 def _address_file(tmp_path, addresses, name="trace.log") -> str:
@@ -521,7 +521,7 @@ def test_a_pe_header_far_into_the_file_keeps_its_identity(tmp_path, lfanew):
     assert result.match.reasons == {0: "pe-header"} and result.coverage_set.blocks == frozenset({0x401000})
 
 
-# ---------------------------------------------------------- directories
+# Directories
 
 
 def _corpus(tmp_path):
@@ -708,7 +708,7 @@ def test_a_combined_directory_set_is_the_union_of_its_files(view, tmp_path):
     assert [outcome.set_name for outcome in combined.files] == ["A"] * 5
 
 
-# -------------------------------------------------------------- highlights
+# Highlights
 
 
 def test_user_highlights_are_restored(view):
@@ -840,7 +840,7 @@ def test_highlight_skips_blocks_that_vanished(view, monkeypatch):
     assert result == (0, 0, 0)
 
 
-# ------------------------------------------------------------- frontier comments
+# Frontier comments
 
 
 def test_frontier_entries_point_at_the_branch(view):
@@ -870,7 +870,7 @@ def test_frontier_comments_tolerate_a_view_without_comment_listing(view, monkeyp
     assert adapter.remove_frontier_comments(view) == 0
 
 
-# ------------------------------------------------------- creating functions
+# Creating functions
 
 
 def test_create_functions():
@@ -898,7 +898,7 @@ def test_create_functions():
     assert adapter.is_executable(Broken(b""), 0) is False
 
 
-# ----------------------------------------------------------------- exports
+# Exports
 
 
 def test_file_sets_export_the_recorded_ranges(view):
@@ -984,7 +984,7 @@ def test_drcov_export_of_many_points_is_not_quadratic():
     assert result.records == len(expected) and result.skipped == {}
 
 
-# ------------------------------------------------------------------ queries
+# Queries
 
 
 def test_coverage_at_tells_whether_the_instruction_ran(view):
@@ -1017,7 +1017,7 @@ def test_function_coverage_has_detail(view):
     assert row.detail.partial_blocks == 1
 
 
-# ---------------------------------------------------------------- rendering
+# Rendering
 
 
 def test_reports_are_shown_in_the_view_when_possible(view):
@@ -1201,7 +1201,7 @@ def test_set_summaries_never_decode_a_large_state_on_the_ui_thread(view, monkeyp
     assert adapter.set_summaries(view) == [] and adapter.stored_summaries(view) is None
 
 
-# ------------------------------------------------- reported data loss
+# Reported data loss
 
 
 def test_frontier_entries_warn_when_the_reach_budget_runs_out(view, monkeypatch):

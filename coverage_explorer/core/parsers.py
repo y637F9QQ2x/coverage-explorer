@@ -137,7 +137,7 @@ _V1_COLUMNS = ("id", "size", "path")
 _MAX_COLUMNS = 32
 
 
-# ---------------------------------------------------------------- helpers
+# Helpers
 
 
 class _Warnings:
@@ -290,7 +290,7 @@ def _non_space_after(data: bytes, position: int) -> bool:
     return False
 
 
-# ------------------------------------------------------------------ drcov
+# drcov
 
 
 @dataclass(frozen=True)
@@ -776,7 +776,7 @@ def _check_block(block: Block, known: set[int], max_id: int, max_offset: int, ma
         raise ValueError(f"block {tuple(block)!r} cannot be represented in this drcov layout")
 
 
-# ---------------------------------------------------------- module+offset
+# module+offset
 
 
 def parse_module_offset_text(
@@ -851,7 +851,7 @@ def write_module_offset_text(coverage: CoverageData) -> str:
     return "".join(lines)
 
 
-# ----------------------------------------------------------- address list
+# Address list
 
 
 def _address_value(token: str) -> int | None:
@@ -1002,7 +1002,7 @@ def write_address_list(coverage: CoverageData) -> str:
     return "".join(lines)
 
 
-# ---------------------------------------------------------- auto-detection
+# Auto-detection
 
 
 _DETECTION_WINDOW = 1 << 20

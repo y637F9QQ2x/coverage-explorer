@@ -45,7 +45,7 @@ from coverage_explorer.core.errors import (
 SETS = {"A": {1, 2, 3, 4}, "B": {3, 4, 5, 6}, "C": {1, 3, 5, 7}, "D": set(), "run_2": {9}}
 
 
-# ---------------------------------------------------------------- tokens
+# Tokens
 
 
 def test_tokenizer_kinds_and_positions():
@@ -90,7 +90,7 @@ def test_valid_names():
     assert not is_valid_name("a b") and not is_valid_name(None) and not is_valid_name(3)
 
 
-# ----------------------------------------------------------------- parser
+# Parser
 
 
 def test_precedence_follows_the_grammar():
@@ -175,7 +175,7 @@ def test_long_chains_do_not_recurse():
     assert len(format_expression(chain)) > 5000
 
 
-# ------------------------------------------------------------- evaluation
+# Evaluation
 
 
 def test_unknown_names():
@@ -225,7 +225,7 @@ def test_names_in():
     assert names_in(parse("D")) == ["D"]
 
 
-# ------------------------------------------------------------- formatting
+# Formatting
 
 
 @pytest.mark.parametrize(
@@ -260,7 +260,7 @@ def test_format_of_mixed_precedence_trees_keeps_left_to_right_meaning():
     assert format_expression(Operation(Name("A"), ())) == "A"
 
 
-# ------------------------------------------------------------------- laws
+# Laws
 
 
 def _random_sets(rng: random.Random) -> dict[str, set[int]]:
@@ -357,7 +357,7 @@ def test_random_expressions_agree_with_python():
         assert evaluate(format_expression(tree), sets) == evaluate(tree, sets)
 
 
-# ------------------------------------------------ complement, ALL, TOUCHED
+# Complement, ALL, TOUCHED
 
 UNIVERSE = frozenset(range(10))
 FUNCTIONS = {frozenset({1, 2, 3}), frozenset({4, 5}), frozenset({9})}

@@ -73,7 +73,7 @@ def file_set(name: str, records) -> CoverageSet:
     return CoverageSet(name, frozenset(), profile=CoverageProfile.from_records(records))
 
 
-# -------------------------------------------------------------- the index cache
+# The index cache
 
 
 def test_the_index_is_read_once_while_the_analysis_does_not_change(watched, walks):
@@ -206,7 +206,7 @@ def test_a_disposed_wrapper_has_a_key_and_serves_nothing(watched):
     assert not entry.serves(other) and not adapter._same_view(watched, other)
 
 
-# ------------------------------------------- the UI: kept from command to command until the file closes
+# The UI: kept from command to command until the file closes
 
 
 class _FakeUI:
@@ -356,7 +356,7 @@ def test_the_watch_listens_to_everything_without_notification_flags(monkeypatch)
     assert adapter._watched_notifications() is None
 
 
-# ----------------------------------------------------- questions about one place
+# Questions about one place
 
 
 def test_address_and_function_questions_do_not_walk_the_analysis(view, walks, tmp_path):
@@ -467,7 +467,7 @@ def test_list_coverage_sets_uses_the_cached_index(watched, walks, tmp_path):
     assert len(walks) == 1 and "The view has 8 analysed basic blocks." in bn.reports[-1]["contents"]
 
 
-# ------------------------------------------------- hits of a combined directory
+# Hits of a combined directory
 
 
 def _trace_corpus(tmp_path):
@@ -533,7 +533,7 @@ def test_directory_report_explains_the_hits(view, tmp_path):
     assert plugin.DIRECTORY_MODES[0] == "One combined set (hit count = number of files that reached a block)"
 
 
-# ---------------------------------------------- functions at unanalysed coverage
+# Functions at unanalysed coverage
 
 
 def _switch_view(tmp_path):

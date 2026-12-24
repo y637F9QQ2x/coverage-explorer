@@ -30,7 +30,7 @@ def sample_index() -> ViewIndex:
     return index
 
 
-# ------------------------------------------------------------ algebra
+# Algebra
 
 
 def test_touched_depth_counts_nested_calls():
@@ -43,7 +43,7 @@ def test_touched_depth_counts_nested_calls():
         algebra.touched_depth("TOUCHED(")
 
 
-# -------------------------------------------------------------- index
+# Index
 
 
 def test_fingerprint_is_computed_once_per_state():
@@ -98,7 +98,7 @@ def test_function_rows_use_exact_block_hits():
     assert index.block_detail(0x100, 0x110, True, profile, None, {})[4] == 1
 
 
-# ------------------------------------------------------------ registry
+# Registry
 
 
 def test_coverage_set_hits_prefer_exact_counts_for_unchanged_blocks():
@@ -292,7 +292,7 @@ def test_touched_depth_ignores_unparsable_expressions():
     assert registry.touched_depth() == 0
 
 
-# ----------------------------------------------------------- exporters
+# Exporters
 
 
 def test_inside_functions_report():

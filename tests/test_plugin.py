@@ -60,7 +60,7 @@ def errors() -> list[str]:
     return [box["text"] for box in bn.message_boxes if box["icon"] == bn.MessageBoxIcon.ErrorIcon]
 
 
-# -------------------------------------------------------------------- load
+# Load
 
 
 def test_load_creates_a_highlighted_set_and_shows_a_summary(view, tmp_path):
@@ -139,7 +139,7 @@ def test_non_latin1_names_are_sanitised_for_choice_dialogs(view, tmp_path):
     assert choices == ["A: 1 blocks (file: ?????.drcov)"] and errors() == []
 
 
-# ---------------------------------------------------------------- algebra
+# Algebra
 
 
 def test_combine_sets(view, tmp_path):
@@ -208,7 +208,7 @@ def test_combine_without_input_or_sets(view, tmp_path):
     assert list(sets(view)) == ["A"] and errors() == []
 
 
-# -------------------------------------------------------------- highlights
+# Highlights
 
 
 def test_highlight_and_clear(view, tmp_path):
@@ -247,7 +247,7 @@ def test_set_selection_can_be_cancelled(view, tmp_path):
     assert list(sets(view)) == ["A"] and errors() == [] and len(bn.reports) == 1
 
 
-# ----------------------------------------------------------------- reports
+# Reports
 
 
 def test_coverage_report(view, tmp_path):
@@ -372,7 +372,7 @@ def test_export_set_cancelled(view, tmp_path):
     assert errors() == []
 
 
-# --------------------------------------------------------- set management
+# Set management
 
 
 def test_remove_set_asks_first_and_clears_its_highlight(view, tmp_path):
@@ -402,7 +402,7 @@ def test_list_sets(view, tmp_path):
     assert last_report()["title"] == "Coverage sets" and "| A | file | 1 | 12.50% | 1 | a.drcov |" in contents
 
 
-# ---------------------------------------------------- address and function
+# Address and function
 
 
 def test_coverage_at_address(view, tmp_path):
@@ -432,7 +432,7 @@ def test_function_coverage(view, tmp_path):
     assert "| A | 2 | 4 | 50.00% | 8/16 | 32/64 | 1 | a.drcov |" in report["contents"]
 
 
-# ------------------------------------------------------------ robustness
+# Robustness
 
 
 def test_is_valid_callbacks(view, tmp_path):

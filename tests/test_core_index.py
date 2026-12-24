@@ -115,7 +115,7 @@ def test_frontier_entries():
     assert orphan.frontier({0x30}) == [FrontierEntry(0x30, 0x30, "", (0x40,))]
 
 
-# ------------------------------------------------------ profiles and detail
+# Profiles and detail
 
 
 def test_covered_by_profile_and_outside():

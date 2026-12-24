@@ -263,7 +263,7 @@ def test_state_that_could_not_be_read_back_is_never_written(monkeypatch):
         registry.to_json()
 
 
-# ------------------------------------------------------------ version 2
+# Version 2
 
 
 def test_names_are_never_handed_out_twice():

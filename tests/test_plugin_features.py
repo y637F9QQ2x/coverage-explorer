@@ -65,7 +65,7 @@ def corpus(tmp_path) -> str:
     return str(directory)
 
 
-# -------------------------------------------------------------- directories
+# Directories
 
 
 def test_load_directory_as_one_combined_set(view, tmp_path):
@@ -112,7 +112,7 @@ def test_load_directory_waits_for_the_analysis_when_asked(view, tmp_path):
     assert view.analysis_waits == 1
 
 
-# ---------------------------------------------------------------- loading
+# Loading
 
 
 def test_loading_a_file_twice_asks_first(view, tmp_path):
@@ -174,7 +174,7 @@ def test_partly_executed_blocks_are_highlighted_per_instruction_on_load(view, tm
     }
 
 
-# ---------------------------------------------------------------- renaming
+# Renaming
 
 
 def test_rename_coverage_set(view, tmp_path):
@@ -201,7 +201,7 @@ def test_rename_coverage_set(view, tmp_path):
     assert adapter.load_registry(view).names() == ["run1", "B", "C"] and len(errors()) == 3
 
 
-# ----------------------------------------------------------- highlighting
+# Highlighting
 
 
 def test_highlight_and_clear_report_what_they_did(view, tmp_path):
@@ -298,7 +298,7 @@ def test_list_sets_drops_an_undone_highlight(view, tmp_path):
     assert plugin._has_highlight(view) is False
 
 
-# ------------------------------------------------------------- the frontier
+# The frontier
 
 
 def test_frontier_comments_are_replaced_and_removed(view, tmp_path):
@@ -357,7 +357,7 @@ def test_export_frontier_can_be_cancelled(view, tmp_path):
     assert errors() == [] and not list(tmp_path.glob("frontier-*"))
 
 
-# ------------------------------------------------- unanalysed coverage
+# Unanalysed coverage
 
 
 def test_create_functions_at_unanalysed_coverage(view, tmp_path):
@@ -399,7 +399,7 @@ def test_create_functions_needs_a_file_set(view):
     assert last_text() == "No file coverage sets are loaded."
 
 
-# ------------------------------------------------------------- exports
+# Exports
 
 
 def test_export_coverage_set_reports_what_was_left_out(view, tmp_path):
@@ -416,7 +416,7 @@ def test_export_coverage_set_reports_what_was_left_out(view, tmp_path):
     )
 
 
-# ---------------------------------------------------------- set management
+# Set management
 
 
 def test_combine_with_all_complement_touched_and_an_empty_result(view, tmp_path):

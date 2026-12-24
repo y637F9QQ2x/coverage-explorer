@@ -41,7 +41,7 @@ def every_item(monkeypatch):
     monkeypatch.setattr(errors, "CANCEL_CHECK_INTERVAL", 1)
 
 
-# ------------------------------------------------------------------ helper
+# Helper
 
 
 def test_check_cancelled_asks_on_the_first_item_and_then_once_per_interval():
@@ -57,7 +57,7 @@ def test_check_cancelled_asks_on_the_first_item_and_then_once_per_interval():
     assert adapter.OperationCancelled is OperationCancelled  # the adapter re-exports the core's class
 
 
-# -------------------------------------------------------------------- core
+# Core
 
 
 def _module_offset_text(lines: int) -> bytes:
@@ -123,7 +123,7 @@ def test_the_frontier_reach_walk_can_be_cancelled(every_item):
         reachable_uncovered([0x1004], covered, edges, cancelled=After(1))
 
 
-# ----------------------------------------------------------------- adapter
+# Adapter
 
 
 def _paint(view) -> tuple[dict[int, tuple[int, ...]], dict[tuple[int, int], tuple[int, ...]]]:
@@ -256,7 +256,7 @@ def test_loading_stops_while_a_file_is_parsed(every_item, view, tmp_path):
         adapter.load_directory(view, str(directory), CoverageRegistry(VIEW_BASE), combine=True, cancelled=After(12))
 
 
-# ------------------------------------------------------------------ plugin
+# Plugin
 
 
 @pytest.fixture
