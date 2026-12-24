@@ -83,8 +83,8 @@ the binary.
 Offsets are rebased onto the image base of the view. A basic block counts as covered when any recorded range
 overlaps it; records without a size (module+offset, address lists) mark the block that contains their address.
 
-An address list recorded under ASLR can miss the analysed code. When most addresses of an address list lie
-outside it, Coverage Explorer looks for the page-aligned shift that puts them inside it (for example a PIE traced at
+An address list recorded under ASLR can miss the analysed code. When most of its addresses lie outside the analysed
+code, Coverage Explorer looks for the page-aligned shift that puts them inside it (for example a PIE traced at
 `0x555555554000` or a DLL at a random base) and applies it, with a note in the summary. When no shift fits, it
 asks for the base address the module had while it was traced.
 
@@ -167,8 +167,9 @@ The settings are in the Coverage Explorer group of Binary Ninja's settings.
   For address traces that is how often the block ran; drcov records each block once, so a single drcov file has
   one hit per block.
 - In a combined directory set a block's hit count is the number of files that reached the block, counted when the
-  directory is loaded, also when the files reached it at different addresses. A block that a later reanalysis
-  added, split or grew gets the most files that recorded any one byte or address of it instead.
+  directory is loaded, even when the files reached it at different addresses. For a block that a later reanalysis
+  added, split or grew, the hit count is instead the largest number of files that recorded any one byte or address
+  of it.
 - Instruction totals are counted for the functions a set touches.
 
 ## Troubleshooting
