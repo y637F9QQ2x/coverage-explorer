@@ -107,7 +107,7 @@ All commands are under Plugins > Coverage Explorer. Every command that changes s
 | Show Coverage Frontier... | Covered blocks with uncovered successors, most uncovered code behind them first, and covered blocks that end in a branch Binary Ninja could not resolve. |
 | Comment Coverage Frontier... | Comment the branch (the last instruction) of each frontier block with `[coverage frontier: A] ...`. Outdated frontier comments are removed; other comments are never overwritten. |
 | Remove Frontier Comments | Delete every comment that Comment Coverage Frontier wrote. |
-| Create Functions at Unanalysed Coverage... | Create a function at the start of each covered range that lies in executable code Binary Ninja has not analysed (undiscovered functions), then map the sets again. A range between the blocks of one existing function gets no function, because one there would split the existing function; the report lists such ranges with their function (see Troubleshooting). |
+| Create Functions at Unanalysed Coverage... | Create a function at the start of each covered range that lies in executable code Binary Ninja has not analysed (undiscovered functions), then map the sets again. No function is created for a range between the blocks of an existing function, since it would split that function; the report lists such ranges with their function (see Troubleshooting). |
 | Export Coverage Report... | Save the per-function report as CSV, JSON or Markdown. |
 | Export Coverage Frontier... | Save the frontier as CSV, JSON or Markdown. |
 | Export Coverage Set... | Save a set as a drcov, module+offset or address-list file. File sets keep the recorded byte ranges, so loading the export gives the same set; records that cannot be written are counted with the reason. |
