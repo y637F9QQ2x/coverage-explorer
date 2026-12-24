@@ -1,4 +1,4 @@
-"""bn_adapter and plugin behaviour added for the re-verification.
+"""Index cache, single-address and single-function queries, directory hit counts and function creation.
 
 * the index of the analysis is cached per view and dropped when Binary Ninja reports a change;
   in the UI it is kept from one command to the next (each gets a new view wrapper) until the file closes;

@@ -1,4 +1,4 @@
-"""Core behaviour added for the re-verification: exact file counts, local evaluation, enclosing functions."""
+"""Core: exact file counts, local evaluation and enclosing functions."""
 
 from __future__ import annotations
 

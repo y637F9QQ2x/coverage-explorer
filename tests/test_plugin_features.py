@@ -1,4 +1,4 @@
-"""The new and changed commands end to end: directories, prompts, renaming, feedback and the frontier tools."""
+"""Directory loading, prompts, renaming, command feedback and the frontier tools, end to end."""
 
 from __future__ import annotations
 
